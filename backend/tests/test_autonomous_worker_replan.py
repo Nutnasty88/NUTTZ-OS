@@ -244,6 +244,12 @@ def test_run_worker_stops_before_claiming_second_task_on_replan(
         ) or True,
     )
 
+    monkeypatch.setattr(
+        autonomous_worker,
+        "require_mission_plan_approval",
+        lambda mission_id: {"approved": True},
+    )
+
     autonomous_worker._stop_event.clear()
 
     autonomous_worker._run_worker(

@@ -559,14 +559,19 @@ def _run_worker(
                 lease_lost.set()
                 return
 
-    heartbeat_thread = threading.Thread(
-        target=heartbeat_worker_lease,
-        name=f"nuttz-worker-lease-{mission_id}",
-        daemon=True,
-    )
-    heartbeat_thread.start()
+    heartbeat_thread = None
 
     try:
+        # Enforce approval at the internal execution boundary.
+        require_mission_plan_approval(mission_id)
+
+        heartbeat_thread = threading.Thread(
+            target=heartbeat_worker_lease,
+            name=f"nuttz-worker-lease-{mission_id}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
+
         while not _stop_event.is_set():
             if lease_lost.is_set():
                 raise RuntimeError(
@@ -739,7 +744,8 @@ def _run_worker(
 
     finally:
         heartbeat_stop.set()
-        heartbeat_thread.join(timeout=2.0)
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=2.0)
 
         try:
             release_worker_lease(

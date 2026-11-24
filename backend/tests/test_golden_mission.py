@@ -313,6 +313,9 @@ def test_golden_worker_completes_tasks_and_deliverable(
         fake_create_deliverable,
     )
 
+    approval = executor.approve_mission_plan(mission_id)
+    assert approval["approved"] is True
+
     autonomous_worker._stop_event.clear()
 
     lease = autonomous_worker.acquire_worker_lease(
