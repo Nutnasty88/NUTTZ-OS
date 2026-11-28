@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 import requests
@@ -11,9 +12,78 @@ OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 MODEL = "qwen3:8b"
 
 
+def _validate_mission_id(mission_id: int) -> None:
+    if (
+        isinstance(mission_id, bool)
+        or not isinstance(mission_id, int)
+        or mission_id <= 0
+    ):
+        raise ValueError(
+            "Researcher mission ID must be a positive integer."
+        )
+
+
+def _normalize_research_report(
+    report: Any,
+    *,
+    allow_legacy: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(report, dict):
+        raise ValueError("Researcher response must be a JSON object.")
+
+    summary = report.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("Researcher report requires a non-empty summary.")
+
+    normalized = {"summary": summary.strip()}
+
+    for field in ("technologies", "steps", "risks"):
+        if field not in report and allow_legacy:
+            value = []
+        else:
+            value = report.get(field)
+
+        if not isinstance(value, list):
+            raise ValueError(
+                f"Researcher report field '{field}' must be a list."
+            )
+
+        if any(not isinstance(item, str) for item in value):
+            raise ValueError(
+                f"Every item in Researcher field '{field}' must be a string."
+            )
+
+        normalized[field] = [
+            item.strip() for item in value if item.strip()
+        ]
+
+    return normalized
+
+
+def _parse_research_response(raw: str) -> dict[str, Any]:
+    """Parse and validate the Researcher JSON contract."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Researcher returned an empty response.")
+
+    content = raw.strip()
+    content = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        content,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    try:
+        report = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Researcher returned invalid JSON: {error}"
+        ) from error
+
+    return _normalize_research_report(report)
+
 def ensure_research_table() -> None:
     conn = get_connection()
-
     try:
         conn.execute(
             """
@@ -36,10 +106,11 @@ def save_research_report(
     mission_id: int,
     report: dict[str, Any],
 ) -> None:
+    _validate_mission_id(mission_id)
+    report = _normalize_research_report(report)
+
     ensure_research_table()
-
     conn = get_connection()
-
     try:
         conn.execute(
             """
@@ -58,11 +129,7 @@ def save_research_report(
                 report_json=excluded.report_json,
                 updated_at=CURRENT_TIMESTAMP
             """,
-            (
-                mission_id,
-                MODEL,
-                json.dumps(report),
-            ),
+            (mission_id, MODEL, json.dumps(report)),
         )
         conn.commit()
     finally:
@@ -73,9 +140,7 @@ def get_research_report(
     mission_id: int,
 ) -> dict[str, Any] | None:
     ensure_research_table()
-
     conn = get_connection()
-
     try:
         row = conn.execute(
             """
@@ -99,12 +164,12 @@ def get_research_report(
     try:
         report = json.loads(row["report_json"])
     except json.JSONDecodeError:
-        report = {
-            "summary": row["report_json"],
-            "technologies": [],
-            "steps": [],
-            "risks": [],
-        }
+        report = {"summary": row["report_json"]}
+
+    report = _normalize_research_report(
+        report,
+        allow_legacy=True,
+    )
 
     return {
         "mission_id": row["mission_id"],
@@ -118,7 +183,22 @@ def get_research_report(
 def research(
     mission_id: int,
     mission_title: str,
+    mission_plan: str | None = None,
 ) -> dict[str, Any]:
+    _validate_mission_id(mission_id)
+
+    if not isinstance(mission_title, str) or not mission_title.strip():
+        raise ValueError(
+            "Researcher mission title must be a non-empty string."
+        )
+
+    if mission_plan is not None and not isinstance(mission_plan, str):
+        raise ValueError(
+            "Researcher mission plan must be a string or None."
+        )
+
+    mission_title = mission_title.strip()
+
     log_event(
         mission_id,
         "Researcher",
@@ -132,45 +212,54 @@ You are the Research Agent inside NUTTZ OS.
 Mission:
 {mission_title}
 
-Produce a concise technical research report.
+Planner task plan:
+{mission_plan or "No detailed plan was provided."}
 
-Return JSON only.
+Research the mission in the context of the supplied plan.
+Identify useful technologies, practical implementation steps,
+and meaningful risks.
 
-Format:
+Return JSON only, using this exact structure:
 
 {{
-  "summary": "...",
-  "technologies": ["..."],
-  "steps": ["..."],
-  "risks": ["..."]
+  "summary": "A concise technical research summary",
+  "technologies": ["technology or tool"],
+  "steps": ["practical implementation step"],
+  "risks": ["risk and mitigation"]
 }}
 """
 
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": MODEL,
-            "prompt": prompt,
-            "stream": False,
-        },
-        timeout=180,
-    )
-
-    response.raise_for_status()
-
-    result = response.json()["response"]
-
     try:
-        report = json.loads(result)
-    except json.JSONDecodeError:
-        report = {
-            "summary": result,
-            "technologies": [],
-            "steps": [],
-            "risks": [],
-        }
+        response = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL,
+                "prompt": prompt,
+                "stream": False,
+            },
+            timeout=180,
+        )
+        response.raise_for_status()
 
-    save_research_report(mission_id, report)
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("response"), str
+        ):
+            raise ValueError(
+                "Ollama response did not contain a text response."
+            )
+
+        report = _parse_research_response(payload["response"])
+        save_research_report(mission_id, report)
+
+    except Exception as error:
+        log_event(
+            mission_id,
+            "Researcher",
+            "failed",
+            f"Research failed: {error}",
+        )
+        raise
 
     log_event(
         mission_id,
@@ -178,5 +267,4 @@ Format:
         "completed",
         "Research completed",
     )
-
     return report
