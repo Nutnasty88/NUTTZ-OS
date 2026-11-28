@@ -410,6 +410,59 @@ def parse_plan_tasks(plan: str) -> list[dict[str, Any]]:
     return tasks
 
 
+
+def validate_plan_tasks(plan: str) -> list[dict[str, Any]]:
+    """Validate new Planner output without changing legacy parser behavior."""
+    if not isinstance(plan, str) or not plan.strip():
+        raise ValueError("Planner returned an empty plan.")
+
+    executable_plan = plan.strip()
+
+    success_match = re.search(
+        r"^[ \t]*Success-check:[ \t]*(?:\r?\n|$)",
+        executable_plan,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+
+    if success_match is not None:
+        executable_plan = executable_plan[:success_match.start()].rstrip()
+
+    headings = list(
+        re.finditer(
+            r"^[ \t]*(\d+)\.[ \t]*(\S.*)$",
+            executable_plan,
+            flags=re.MULTILINE,
+        )
+    )
+
+    if not headings:
+        raise ValueError(
+            "Planner plan must contain numbered executable tasks."
+        )
+
+    positions = [int(match.group(1)) for match in headings]
+
+    if positions != list(range(1, len(positions) + 1)):
+        raise ValueError(
+            "Planner task numbers must be unique, contiguous, and start at 1."
+        )
+
+    tasks = parse_plan_tasks(plan)
+
+    if len(tasks) != len(headings):
+        raise ValueError(
+            "Planner task structure could not be parsed consistently."
+        )
+
+    for index, task in enumerate(tasks, start=1):
+        if task["position"] != index or not str(task["title"]).strip():
+            raise ValueError(
+                f"Planner task {index} has an invalid position or title."
+            )
+
+    return tasks
+
+
 def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
     ensure_task_table()
     ensure_mission_approval_columns()

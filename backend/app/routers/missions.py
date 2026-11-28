@@ -23,6 +23,7 @@ from services.executor import (
     revise_pending_task,
     rollback_interrupted_task_reset,
     sync_tasks,
+    validate_plan_tasks,
 )
 from services.planner import (
     create_plan,
@@ -32,9 +33,11 @@ from services.planner import (
 from app.services.researcher import get_research_report, research
 from app.services.reporter import create_deliverable, get_deliverable
 from services.autonomous_worker import (
+    acquire_worker_lease,
     get_worker_lease,
     get_worker_status,
     pause_worker,
+    release_worker_lease,
     start_worker,
 )
 from services.workspace_executor import (
@@ -240,21 +243,8 @@ def run_mission(mission_id: int):
     finally:
         conn.close()
 
-    try:
-        planner_result = create_plan(mission_id)
-
-        research_result = research(
-            mission_id,
-            mission["title"],
-        )
-
-        tasks = sync_tasks(
-            mission_id,
-            planner_result["plan"],
-        )
-    except Exception as error:
+    def fail_mission_stage(stage: str, error: Exception) -> None:
         conn = get_connection()
-
         try:
             conn.execute(
                 """
@@ -273,8 +263,43 @@ def run_mission(mission_id: int):
 
         raise HTTPException(
             status_code=500,
-            detail=f"Planner Agent failed: {error}",
+            detail=f"{stage} failed: {error}",
         ) from error
+
+    try:
+        planner_result = create_plan(mission_id)
+    except Exception as error:
+        fail_mission_stage("Planner Agent", error)
+
+    mission_plan = (
+        planner_result.get("plan")
+        if isinstance(planner_result, dict)
+        else None
+    )
+    if not isinstance(mission_plan, str) or not mission_plan.strip():
+        fail_mission_stage(
+            "Planner Agent",
+            ValueError("Planner returned an empty or invalid plan."),
+        )
+
+    try:
+        validate_plan_tasks(mission_plan)
+    except Exception as error:
+        fail_mission_stage("Planner Agent", error)
+
+    try:
+        research_result = research(
+            mission_id,
+            mission["title"],
+            mission_plan=mission_plan,
+        )
+    except Exception as error:
+        fail_mission_stage("Researcher Agent", error)
+
+    try:
+        tasks = sync_tasks(mission_id, mission_plan)
+    except Exception as error:
+        fail_mission_stage("Executor task synchronization", error)
 
     return {
         "success": True,
@@ -2108,25 +2133,40 @@ def launch_mission_workspace_project(
     Launch only the entrypoint recorded in the verified
     NUTTZ project manifest.
 
-    This endpoint deliberately accepts no command,
-    executable, arguments, or artifact path.
+    The launch acquires an exclusive mission lease so it
+    cannot overlap with Autonomous Worker execution.
     """
     _require_mission(mission_id)
 
     try:
-        result = launch_verified_project(
-            mission_id
-        )
-    except WorkspaceExecutionError as error:
+        lease = acquire_worker_lease(mission_id)
+    except RuntimeError as error:
         raise HTTPException(
             status_code=409,
             detail=str(error),
         ) from error
-    except (
-        WorkspaceNotFoundError,
-        WorkspacePathError,
-        WorkspaceConflictError,
-    ) as error:
-        raise _workspace_http_error(error) from error
 
-    return result
+    try:
+        try:
+            result = launch_verified_project(
+                mission_id
+            )
+        except WorkspaceExecutionError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=str(error),
+            ) from error
+        except (
+            WorkspaceNotFoundError,
+            WorkspacePathError,
+            WorkspaceConflictError,
+        ) as error:
+            raise _workspace_http_error(error) from error
+
+        return result
+
+    finally:
+        release_worker_lease(
+            mission_id,
+            lease["owner_token"],
+        )
