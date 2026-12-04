@@ -767,6 +767,176 @@ def list_tasks():
     assert rows == [(1, "Buy milk")]
 
 
+
+def test_http_runner_cleans_up_child_when_service_startup_fails(
+    isolated_builder_root,
+):
+    import os
+    import time
+
+    mission_id = 12015
+    workspace_name = f"mission-{mission_id}"
+    workspace_manager.create_workspace(workspace_name)
+
+    child_code = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open('child.pid', 'w') as stream:\n"
+        "    stream.write(str(os.getpid()))\n"
+        "with open('child_ticks.txt', 'a', buffering=1) as stream:\n"
+        "    while True:\n"
+        "        stream.write('tick\\n')\n"
+        "        time.sleep(0.05)\n"
+    )
+
+    source = (
+        "import asyncio\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        f"child_code = {child_code!r}\n"
+        "@app.on_event('startup')\n"
+        "async def fail_startup():\n"
+        "    subprocess.Popen([sys.executable, '-c', child_code])\n"
+        "    for _ in range(100):\n"
+        "        if Path('child.pid').exists():\n"
+        "            break\n"
+        "        await asyncio.sleep(0.01)\n"
+        "    raise RuntimeError('intentional startup failure')\n"
+    )
+
+    workspace_manager.write_workspace_file(
+        workspace_name,
+        "main.py",
+        source,
+    )
+
+    with pytest.raises(WorkspaceExecutionError):
+        workspace_executor.execute_loopback_http_service_checks(
+            mission_id,
+            "main.py",
+            [{
+                "method": "GET",
+                "path": "/health",
+                "expected_status": 200,
+            }],
+        )
+
+    workspace = isolated_builder_root / workspace_name
+    pid_file = workspace / "child.pid"
+    ticks_file = workspace / "child_ticks.txt"
+
+    assert pid_file.is_file()
+    assert ticks_file.is_file()
+
+    child_pid = int(pid_file.read_text())
+    first_size = ticks_file.stat().st_size
+    time.sleep(0.25)
+
+    assert ticks_file.stat().st_size == first_size, (
+        f"Child process {child_pid} continued running after cleanup."
+    )
+
+
+
+def test_http_runner_timeout_kills_child_process_group(
+    isolated_builder_root,
+    monkeypatch,
+):
+    import time
+
+    mission_id = 12016
+    workspace_name = f"mission-{mission_id}"
+    workspace_manager.create_workspace(workspace_name)
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "HTTP_RUNNER_TIMEOUT_SECONDS",
+        3,
+    )
+
+    child_code = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open('child.pid', 'w') as stream:\n"
+        "    stream.write(str(os.getpid()))\n"
+        "with open('child_ticks.txt', 'a', buffering=1) as stream:\n"
+        "    while True:\n"
+        "        stream.write('tick\\n')\n"
+        "        time.sleep(0.05)\n"
+    )
+
+    service_source = (
+        "import asyncio\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        f"child_code = {child_code!r}\n"
+        "@app.on_event('startup')\n"
+        "async def hang_startup():\n"
+        "    subprocess.Popen([sys.executable, '-c', child_code])\n"
+        "    for _ in range(200):\n"
+        "        if Path('child.pid').exists():\n"
+        "            break\n"
+        "        await asyncio.sleep(0.01)\n"
+        "    await asyncio.sleep(60)\n"
+    )
+
+    workspace_manager.write_workspace_file(
+        workspace_name,
+        "main.py",
+        service_source,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="wall timeout",
+    ):
+        workspace_executor.execute_loopback_http_service_checks(
+            mission_id,
+            "main.py",
+            [{
+                "method": "GET",
+                "path": "/health",
+                "expected_status": 200,
+            }],
+        )
+
+    workspace = isolated_builder_root / workspace_name
+    pid_file = workspace / "child.pid"
+    ticks_file = workspace / "child_ticks.txt"
+
+    assert pid_file.is_file(), "Child process did not start."
+    assert ticks_file.is_file(), "Child process did not write its marker."
+
+    child_pid = int(pid_file.read_text())
+    first_size = ticks_file.stat().st_size
+    time.sleep(0.25)
+
+    assert ticks_file.stat().st_size == first_size, (
+        f"HTTP runner child process {child_pid} continued running "
+        "after the wall timeout."
+    )
+
+
+def test_http_service_checks_reject_boolean_expected_status():
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="expected status is invalid",
+    ):
+        workspace_executor._validate_http_service_checks([
+            {
+                "method": "GET",
+                "path": "/health",
+                "expected_status": True,
+            }
+        ])
+
+
 def test_loopback_http_service_checks_reject_external_url_path(
     isolated_builder_root,
 ):
@@ -1289,4 +1459,566 @@ def test_schema_v3_manifest_requires_launch_type(
     ):
         workspace_executor.verify_project_manifest(
             mission_id
+        )
+
+
+def test_python_sandbox_limits_filesystem_access(
+    isolated_builder_root,
+):
+    create_project(
+        12006,
+        (
+            "from pathlib import Path\n"
+            "Path('inside.txt').write_text('workspace only')\n"
+            "print(Path('/etc/passwd').exists())\n"
+            "print(Path('/home').exists())\n"
+        ),
+        [],
+    )
+
+    execution = execute_python_artifact(
+        12006,
+        "hello.py",
+    )
+
+    assert execution["exit_code"] == 0
+    assert execution["stdout"].splitlines() == [
+        "False",
+        "False",
+    ]
+
+    workspace_file = (
+        isolated_builder_root
+        / "mission-12006"
+        / "inside.txt"
+    )
+    assert workspace_file.read_text() == "workspace only"
+
+
+def test_python_sandbox_blocks_outbound_network(
+    isolated_builder_root,
+):
+    create_project(
+        12007,
+        (
+            "import socket\n"
+            "try:\n"
+            "    socket.create_connection(('1.1.1.1', 443), timeout=0.5)\n"
+            "except OSError:\n"
+            "    print('BLOCKED')\n"
+            "else:\n"
+            "    print('CONNECTED')\n"
+        ),
+        [],
+    )
+
+    execution = execute_python_artifact(
+        12007,
+        "hello.py",
+    )
+
+    assert execution["exit_code"] == 0
+    assert execution["stdout"].strip() == "BLOCKED"
+
+
+def test_python_sandbox_truncates_large_output(
+    isolated_builder_root,
+):
+    create_project(
+        12008,
+        (
+            "print('X' * 12000)\n"
+        ),
+        [],
+    )
+
+    execution = execute_python_artifact(
+        12008,
+        "hello.py",
+    )
+
+    assert execution["exit_code"] == 0
+    assert execution["truncated"] is True
+    assert len(execution["stdout"]) == (
+        workspace_executor.OUTPUT_LIMIT
+    )
+    assert execution["stdout"].endswith(
+        "...[output truncated by NUTTZ-OS]"
+    )
+
+
+def test_python_sandbox_stops_child_after_timeout(
+    isolated_builder_root,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        workspace_executor,
+        "EXECUTION_TIMEOUT_SECONDS",
+        1,
+    )
+
+    child_code = (
+        "import os, signal, time\n"
+        "os.setsid()\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open('child_ready.txt', 'w') as ready:\n"
+        "    ready.write(str(os.getpid()))\n"
+        "with open('child_ticks.txt', 'a', buffering=1) as stream:\n"
+        "    while True:\n"
+        "        stream.write('tick\\n')\n"
+        "        time.sleep(0.05)\n"
+    )
+
+    source_code = (
+        "import os, subprocess, sys, time\n"
+        f"child = {child_code!r}\n"
+        "subprocess.Popen([sys.executable, '-c', child])\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not os.path.exists('child_ready.txt'):\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        raise RuntimeError('Child did not become ready')\n"
+        "    time.sleep(0.02)\n"
+        "time.sleep(30)\n"
+    )
+
+    create_project(
+        12009,
+        source_code,
+        [],
+    )
+
+    execution = execute_python_artifact(
+        12009,
+        "hello.py",
+    )
+
+    assert execution["status"] == "timeout", execution
+    assert execution["verified"] is False
+
+    workspace = (
+        isolated_builder_root
+        / "mission-12009"
+    )
+
+    ready_file = workspace / "child_ready.txt"
+    child_output = workspace / "child_ticks.txt"
+
+    assert ready_file.exists(), (
+        "Child did not confirm that it entered its own session."
+    )
+    assert child_output.exists()
+
+    first_size = child_output.stat().st_size
+    assert first_size > 0
+
+    __import__("time").sleep(0.5)
+
+    second_size = child_output.stat().st_size
+    assert second_size == first_size, (
+        "Sandbox child continued writing after the parent timed out "
+        "despite creating a new session."
+    )
+
+
+class FakeSystemdLauncher:
+    def __init__(self, *, unreapable=False):
+        self.returncode = 0
+        self.unreapable = unreapable
+        self.kill_called = False
+        self.communicate_calls = 0
+
+    def communicate(self, *args, **kwargs):
+        self.communicate_calls += 1
+
+        if self.unreapable:
+            raise workspace_executor.subprocess.TimeoutExpired(
+                cmd="systemd-run",
+                timeout=kwargs.get("timeout", 1),
+            )
+
+        return b"", b""
+
+    def kill(self):
+        self.kill_called = True
+
+
+@pytest.mark.parametrize("active_state", ["inactive", "failed"])
+def test_systemd_cleanup_accepts_stopped_service_states(
+    monkeypatch,
+    active_state,
+):
+    launcher = FakeSystemdLauncher()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        if command[-1] == "ControlGroup":
+            output = "ControlGroup=\n"
+        else:
+            output = f"ActiveState={active_state}\n"
+
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    workspace_executor._stop_and_verify_systemd_unit(
+        "nuttz-workspace-test.service",
+        launcher,
+    )
+
+    assert len(calls) == 3
+    assert launcher.communicate_calls == 1
+
+
+def test_systemd_cleanup_rejects_active_service(monkeypatch):
+    launcher = FakeSystemdLauncher()
+
+    def fake_run(command, **kwargs):
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        output = (
+            "ControlGroup=\n"
+            if command[-1] == "ControlGroup"
+            else "ActiveState=active\n"
+        )
+
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="remains active",
+    ):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service",
+            launcher,
+        )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["nonzero", "timeout"],
+)
+def test_systemd_cleanup_rejects_unverifiable_service(
+    monkeypatch,
+    failure,
+):
+    launcher = FakeSystemdLauncher()
+
+    def fake_run(command, **kwargs):
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        if command[-1] == "ControlGroup":
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="ControlGroup=\n", stderr=""
+            )
+
+        if failure == "timeout":
+            raise workspace_executor.subprocess.TimeoutExpired(
+                cmd=command,
+                timeout=kwargs["timeout"],
+            )
+
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 1, stdout="", stderr="systemctl show failed"
+        )
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="Could not verify systemd service cleanup",
+    ):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service",
+            launcher,
+        )
+
+
+def test_systemd_cleanup_fails_if_launcher_cannot_be_reaped(
+    monkeypatch,
+):
+    launcher = FakeSystemdLauncher(unreapable=True)
+    launcher_errors = []
+
+    def fake_run(command, **kwargs):
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout="", stderr=""
+        )
+
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="launcher could not be reaped",
+    ):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service",
+            launcher,
+        )
+
+    assert launcher.kill_called is True
+    assert launcher.communicate_calls == 2
+
+
+def test_systemd_cgroup_verification_accepts_empty_cgroup(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup = cgroup_root / "nuttz-test"
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.procs").write_text("", encoding="ascii")
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    workspace_executor._verify_systemd_cgroup_empty(
+        "/nuttz-test"
+    )
+
+
+def test_systemd_cgroup_verification_rejects_remaining_processes(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup = cgroup_root / "nuttz-test"
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.procs").write_text(
+        "12345\n67890\n",
+        encoding="ascii",
+    )
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="still contains processes",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
+        )
+
+
+def test_systemd_cgroup_verification_accepts_removed_cgroup(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup_root.mkdir()
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    workspace_executor._verify_systemd_cgroup_empty(
+        "/already-removed"
+    )
+
+
+def test_systemd_cgroup_verification_rejects_missing_procs_file(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "nuttz-test").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="Could not verify systemd cgroup process membership",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
+        )
+
+
+@pytest.mark.parametrize(
+    "control_group",
+    [
+        "relative/path",
+        "/../outside",
+        "/nuttz-test/../outside",
+        "/nuttz-test//child",
+        "/nuttz-test/./child",
+    ],
+)
+def test_systemd_cgroup_verification_rejects_unsafe_paths(
+    tmp_path,
+    monkeypatch,
+    control_group,
+):
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        tmp_path,
+    )
+
+    with pytest.raises(WorkspaceExecutionError):
+        workspace_executor._verify_systemd_cgroup_empty(
+            control_group
+        )
+
+
+
+def test_systemd_cgroup_verification_checks_nested_cgroups(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    root = cgroup_root / "nuttz-test"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+
+    (root / "cgroup.procs").write_text("", encoding="ascii")
+    (nested / "cgroup.procs").write_text("", encoding="ascii")
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    # An empty nested cgroup hierarchy is accepted.
+    workspace_executor._verify_systemd_cgroup_empty(
+        "/nuttz-test"
+    )
+
+    # A process in a nested cgroup must be detected.
+    (nested / "cgroup.procs").write_text(
+        "24680\n",
+        encoding="ascii",
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="hierarchy still contains processes",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
+        )
+
+
+def test_systemd_service_disables_cgroup_delegation(monkeypatch):
+    captured = {}
+
+    class FakeLauncher:
+        returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            return b"", b""
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return FakeLauncher()
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "SYSTEMD_RUN",
+        "/bin/true",
+    )
+    monkeypatch.setattr(
+        workspace_executor,
+        "SYSTEMD_CTL",
+        "/bin/true",
+    )
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "Popen",
+        fake_popen,
+    )
+    monkeypatch.setattr(
+        workspace_executor,
+        "_stop_and_verify_systemd_unit",
+        lambda unit, launcher: None,
+    )
+
+    workspace_executor._run_systemd_service(
+        ["/usr/bin/true"],
+        timeout=1,
+        stdin=workspace_executor.subprocess.DEVNULL,
+        stdout=workspace_executor.subprocess.PIPE,
+        stderr=workspace_executor.subprocess.PIPE,
+    )
+
+    assert "--property=Delegate=no" in captured["command"]
+    assert "--property=KillMode=control-group" in captured["command"]
+    assert f"--property=TasksMax={workspace_executor.SYSTEMD_TASKS_MAX}" in (
+        captured["command"]
+    )
+
+
+def test_systemd_cgroup_verification_rejects_root_symlink(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "cgroup.procs").write_text("", encoding="ascii")
+
+    cgroup_root.mkdir()
+    (cgroup_root / "nuttz-test").symlink_to(
+        outside,
+        target_is_directory=True,
+    )
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="contains a symlink",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
         )
