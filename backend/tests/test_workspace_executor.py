@@ -2022,3 +2022,118 @@ def test_systemd_cgroup_verification_rejects_root_symlink(
         workspace_executor._verify_systemd_cgroup_empty(
             "/nuttz-test"
         )
+
+def test_systemd_cgroup_verification_rejects_nested_symlink(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    root = cgroup_root / "nuttz-test"
+    outside = tmp_path / "outside"
+
+    root.mkdir(parents=True)
+    outside.mkdir()
+
+    (root / "cgroup.procs").write_text("", encoding="ascii")
+    (outside / "cgroup.procs").write_text("", encoding="ascii")
+
+    (root / "nested").symlink_to(
+        outside,
+        target_is_directory=True,
+    )
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="contains a symlink",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
+        )
+
+
+def test_systemd_cgroup_verification_rejects_procs_symlink(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup = cgroup_root / "nuttz-test"
+    outside = tmp_path / "outside.procs"
+
+    cgroup.mkdir(parents=True)
+    outside.write_text("", encoding="ascii")
+
+    (cgroup / "cgroup.procs").symlink_to(outside)
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="process file is a symlink",
+    ):
+        workspace_executor._verify_systemd_cgroup_empty(
+            "/nuttz-test"
+        )
+
+
+def test_systemd_cleanup_rejects_populated_inactive_cgroup(
+    tmp_path,
+    monkeypatch,
+):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup = cgroup_root / "nuttz-test"
+    cgroup.mkdir(parents=True)
+
+    (cgroup / "cgroup.procs").write_text(
+        "24680\n",
+        encoding="ascii",
+    )
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
+    launcher = FakeSystemdLauncher()
+
+    def fake_run(command, **kwargs):
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        if command[-1] == "ControlGroup":
+            output = "ControlGroup=/nuttz-test\n"
+        else:
+            output = "ActiveState=inactive\n"
+
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="hierarchy still contains processes",
+    ):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service",
+            launcher,
+        )
+
+    assert launcher.communicate_calls == 1

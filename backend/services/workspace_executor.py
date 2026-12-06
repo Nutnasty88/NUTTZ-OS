@@ -220,10 +220,15 @@ def _verify_systemd_cgroup_empty(
                 f"Could not inspect systemd cgroup hierarchy: {error}"
             ) from error
 
+        procs_file = current / "cgroup.procs"
+
         try:
-            contents = (current / "cgroup.procs").read_text(
-                encoding="ascii"
-            )
+            if procs_file.is_symlink():
+                raise WorkspaceExecutionError(
+                    "Systemd cgroup process file is a symlink."
+                )
+
+            contents = procs_file.read_text(encoding="ascii")
         except FileNotFoundError as error:
             if not current.exists():
                 continue
