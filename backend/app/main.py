@@ -3,6 +3,7 @@ from __future__ import annotations
 import platform
 import socket
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,14 +17,8 @@ from app.routers.missions import router as missions_router
 from app.routers.events import router as events_router
 from services.executor import recover_interrupted_tasks
 
-app = FastAPI(
-    title="NUTTZ Core API",
-    description="System management API for NUTTZ OS.",
-    version="0.2.0",
-)
-
-@app.on_event("startup")
-def recover_interrupted_execution_state() -> None:
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> Any:
     recovery = recover_interrupted_tasks()
 
     if recovery["recovered_count"]:
@@ -32,6 +27,16 @@ def recover_interrupted_execution_state() -> None:
             recovery["recovered_count"],
             "interrupted task(s) detected",
         )
+
+    yield
+
+
+app = FastAPI(
+    title="NUTTZ Core API",
+    description="System management API for NUTTZ OS.",
+    version="0.2.0",
+    lifespan=lifespan,
+)
 
 
 app.add_middleware(
