@@ -11,6 +11,8 @@ from services.executor import (
     _controlled_workspace_stdin,
     _evaluate_execution_acceptance,
     _evidence_requirement,
+    _safe_tool_verification_only,
+    _task_safe_tool_names,
     _exact_stdout_requirement,
     _is_workspace_execution_task,
     _is_builder_task,
@@ -1962,3 +1964,30 @@ def test_persistence_verification_requires_external_evidence():
 
     assert _is_builder_task(task) is False
     assert _is_workspace_execution_task(task) is False
+
+
+def test_python_script_task_does_not_qualify_as_safe_tool_evidence():
+    task = {
+        "title": "Write a Python script",
+        "instructions": "Create a Python script that prints Hello.",
+    }
+
+    reason, safe_tools_can_satisfy = _evidence_requirement(task)
+
+    assert "python.version" in _task_safe_tool_names(task)
+    assert _safe_tool_verification_only(task) is False
+    assert reason == ""
+    assert safe_tools_can_satisfy is False
+
+
+def test_python_installation_verification_qualifies_as_safe_tool_evidence():
+    task = {
+        "title": "Verify Python installation",
+        "instructions": "Check that Python is installed.",
+    }
+
+    reason, safe_tools_can_satisfy = _evidence_requirement(task)
+
+    assert _safe_tool_verification_only(task) is True
+    assert safe_tools_can_satisfy is True
+    assert "diagnostic" in reason.lower()

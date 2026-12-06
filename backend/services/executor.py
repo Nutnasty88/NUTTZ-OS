@@ -4750,12 +4750,6 @@ def _evidence_requirement(task: Any) -> tuple[str, bool]:
         ):
             return reason, False
 
-    if safe_tool_names:
-        return (
-            "The task requests an allowlisted local diagnostic.",
-            True,
-        )
-
     return "", False
 
 
