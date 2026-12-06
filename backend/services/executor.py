@@ -4758,6 +4758,7 @@ def _safe_tool_evidence_verified(
 ) -> bool:
     return bool(results) and all(
         result.get("status") == "success"
+        and type(result.get("exit_code")) is int
         and result.get("exit_code") == 0
         for result in results
     )

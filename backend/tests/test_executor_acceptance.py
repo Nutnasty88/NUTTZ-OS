@@ -11,6 +11,7 @@ from services.executor import (
     _controlled_workspace_stdin,
     _evaluate_execution_acceptance,
     _evidence_requirement,
+    _safe_tool_evidence_verified,
     _safe_tool_verification_only,
     _task_safe_tool_names,
     _exact_stdout_requirement,
@@ -1991,3 +1992,46 @@ def test_python_installation_verification_qualifies_as_safe_tool_evidence():
     assert _safe_tool_verification_only(task) is True
     assert safe_tools_can_satisfy is True
     assert "diagnostic" in reason.lower()
+
+
+def test_safe_tool_evidence_requires_successful_zero_exit_results():
+    successful = {
+        "status": "success",
+        "exit_code": 0,
+    }
+
+    assert _safe_tool_evidence_verified([successful]) is True
+    assert _safe_tool_evidence_verified([]) is False
+
+    assert _safe_tool_evidence_verified([
+        successful,
+        {"status": "error", "exit_code": 1},
+    ]) is False
+
+    assert _safe_tool_evidence_verified([
+        {"status": "unavailable", "exit_code": None},
+    ]) is False
+
+    assert _safe_tool_evidence_verified([
+        {"status": "timeout", "exit_code": None},
+    ]) is False
+
+    assert _safe_tool_evidence_verified([
+        {"status": "success", "exit_code": 1},
+    ]) is False
+
+
+def test_safe_tool_evidence_rejects_boolean_and_float_exit_codes():
+    assert _safe_tool_evidence_verified([
+        {"status": "success", "exit_code": False},
+    ]) is False
+
+    assert _safe_tool_evidence_verified([
+        {"status": "success", "exit_code": 0.0},
+    ]) is False
+
+
+def test_safe_tool_evidence_rejects_missing_exit_code():
+    assert _safe_tool_evidence_verified([
+        {"status": "success"},
+    ]) is False
