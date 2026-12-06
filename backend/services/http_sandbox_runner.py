@@ -293,8 +293,10 @@ def main():
                 break
 
     finally:
-        stop_current()
-        session.close()
+        try:
+            stop_current()
+        finally:
+            session.close()
 
     verified = (
         len(steps) == len(checks)

@@ -2137,3 +2137,59 @@ def test_systemd_cleanup_rejects_populated_inactive_cgroup(
         )
 
     assert launcher.communicate_calls == 1
+
+
+def test_http_runner_closes_session_when_service_cleanup_fails(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    session_state = {"closed": False}
+
+    class FakeSession:
+        trust_env = True
+
+        def close(self):
+            session_state["closed"] = True
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.Session = FakeSession
+
+    monkeypatch.setitem(sys.modules, "requests", fake_requests)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["http_sandbox_runner.py", "main"],
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        __import__("io").StringIO(
+            '[{"method":"GET","path":"/health",'
+            '"expected_status":200,"restart_before":false,'
+            '"json_body":null,"has_expected_json":false}]'
+        ),
+    )
+
+    def fail_start(module_name, holder):
+        holder["state"] = {"process": object()}
+
+    def fail_stop(state):
+        raise RuntimeError("intentional cleanup failure")
+
+    import backend.services.http_sandbox_runner as runner
+
+    monkeypatch.setattr(runner, "start_service", fail_start)
+    monkeypatch.setattr(runner, "stop_service", fail_stop)
+
+    try:
+        runner.main()
+    except RuntimeError as error:
+        assert "intentional cleanup failure" in str(error)
+    else:
+        raise AssertionError("Expected cleanup failure.")
+
+    assert session_state["closed"] is True
