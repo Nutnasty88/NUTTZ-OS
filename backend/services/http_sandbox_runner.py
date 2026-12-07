@@ -154,7 +154,12 @@ def stop_service(state):
                 os.killpg(process_group_id, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait()
+            try:
+                process.wait(timeout=STOP_TIMEOUT)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(
+                    "HTTP service process could not be reaped after SIGKILL."
+                ) from error
 
         # The main process is now reaped. Give remaining descendants
         # a bounded grace period, then force-stop any survivors.
@@ -165,6 +170,15 @@ def stop_service(state):
                     os.killpg(process_group_id, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+                # Confirm the process group actually disappears.
+                kill_deadline = time.monotonic() + STOP_TIMEOUT
+                while _process_group_exists(process_group_id):
+                    if time.monotonic() >= kill_deadline:
+                        raise RuntimeError(
+                            "HTTP service process group remains after SIGKILL."
+                        )
+                    time.sleep(0.05)
                 break
             time.sleep(0.05)
 

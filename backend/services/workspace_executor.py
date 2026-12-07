@@ -174,7 +174,9 @@ def _verify_systemd_cgroup_empty(
         )
 
     if not control_group:
-        return
+        raise WorkspaceExecutionError(
+            "Systemd returned an invalid cgroup path."
+        )
 
     if (
         not control_group.startswith("/")
@@ -323,6 +325,9 @@ def _stop_and_verify_systemd_unit(
                 cgroup_query_error = (
                     "systemctl returned no ControlGroup property."
                 )
+            # An empty ControlGroup is valid when systemd has already
+            # removed the transient service's cgroup. The service state
+            # below must still confirm that the unit is stopped.
 
     except (OSError, subprocess.TimeoutExpired) as error:
         cgroup_query_error = str(error)
@@ -395,7 +400,8 @@ def _stop_and_verify_systemd_unit(
             + cgroup_query_error
         )
 
-    _verify_systemd_cgroup_empty(control_group)
+    if control_group:
+        _verify_systemd_cgroup_empty(control_group)
 
     if stop_error and not (
         "not loaded" in stop_error.lower()

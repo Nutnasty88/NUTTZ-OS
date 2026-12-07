@@ -923,6 +923,55 @@ def test_http_runner_timeout_kills_child_process_group(
     )
 
 
+def test_http_runner_rejects_process_group_remaining_after_sigkill(
+    monkeypatch,
+):
+    import tempfile
+
+    import backend.services.http_sandbox_runner as runner
+
+    class FakeProcess:
+        pid = 24680
+
+        def wait(self, timeout=None):
+            return 0
+
+    signals = []
+
+    monkeypatch.setattr(runner, "STOP_TIMEOUT", 0)
+    monkeypatch.setattr(
+        runner.os,
+        "killpg",
+        lambda pgid, sig: signals.append((pgid, sig)),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_process_group_exists",
+        lambda pgid: True,
+    )
+
+    stdout_file = tempfile.TemporaryFile()
+    stderr_file = tempfile.TemporaryFile()
+    state = {
+        "process": FakeProcess(),
+        "stdout": stdout_file,
+        "stderr": stderr_file,
+    }
+
+    with pytest.raises(
+        RuntimeError,
+        match="process group remains after SIGKILL",
+    ):
+        runner.stop_service(state)
+
+    assert signals == [
+        (24680, runner.signal.SIGTERM),
+        (24680, runner.signal.SIGKILL),
+    ]
+    assert stdout_file.closed
+    assert stderr_file.closed
+
+
 def test_http_service_checks_reject_boolean_expected_status():
     with pytest.raises(
         WorkspaceExecutionError,
@@ -1644,9 +1693,21 @@ class FakeSystemdLauncher:
 
 @pytest.mark.parametrize("active_state", ["inactive", "failed"])
 def test_systemd_cleanup_accepts_stopped_service_states(
+    tmp_path,
     monkeypatch,
     active_state,
 ):
+    cgroup_root = tmp_path / "cgroup"
+    cgroup = cgroup_root / "nuttz-test"
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.procs").write_text("", encoding="ascii")
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "CGROUP_ROOT",
+        cgroup_root,
+    )
+
     launcher = FakeSystemdLauncher()
     calls = []
 
@@ -1659,13 +1720,52 @@ def test_systemd_cleanup_accepts_stopped_service_states(
             )
 
         if command[-1] == "ControlGroup":
-            output = "ControlGroup=\n"
+            output = "ControlGroup=/nuttz-test\n"
         else:
             output = f"ActiveState={active_state}\n"
 
         return workspace_executor.subprocess.CompletedProcess(
             command, 0, stdout=output, stderr=""
         )
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "run",
+        fake_run,
+    )
+
+    workspace_executor._stop_and_verify_systemd_unit(
+        "nuttz-workspace-test.service",
+        launcher,
+    )
+
+    assert len(calls) == 3
+    assert launcher.communicate_calls == 1
+
+
+def test_systemd_cleanup_accepts_empty_control_group_for_stopped_service(
+    monkeypatch,
+):
+    launcher = FakeSystemdLauncher()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        output = (
+            "ControlGroup=\n"
+            if command[-1] == "ControlGroup"
+            else "ActiveState=inactive\n"
+        )
+
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+
     monkeypatch.setattr(
         workspace_executor.subprocess,
         "run",
