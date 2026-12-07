@@ -217,6 +217,7 @@ def main():
             stderr_parts.append(stderr)
             holder["state"] = None
 
+    primary_error = None
     try:
         start_service(module_name, holder)
 
@@ -306,9 +307,19 @@ def main():
             if not steps[-1]["verified"]:
                 break
 
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
         try:
             stop_current()
+        except BaseException as cleanup_error:
+            if primary_error is None:
+                raise
+            raise RuntimeError(
+                f"{primary_error}; HTTP service cleanup also failed: "
+                f"{cleanup_error}"
+            ) from primary_error
         finally:
             session.close()
 

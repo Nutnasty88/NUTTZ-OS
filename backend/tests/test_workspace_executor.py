@@ -2094,6 +2094,40 @@ def test_systemd_service_disables_cgroup_delegation(monkeypatch):
     )
 
 
+def test_systemd_nonzero_launch_preserves_cleanup_failure(monkeypatch):
+    launcher = FakeSystemdLauncher()
+    launcher.returncode = 1
+
+    monkeypatch.setattr(workspace_executor, "SYSTEMD_RUN", "/bin/true")
+    monkeypatch.setattr(workspace_executor, "SYSTEMD_CTL", "/bin/true")
+    monkeypatch.setattr(
+        workspace_executor.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launcher,
+    )
+
+    def fail_cleanup(unit, process):
+        raise WorkspaceExecutionError("intentional missing unit")
+
+    monkeypatch.setattr(
+        workspace_executor,
+        "_stop_and_verify_systemd_unit",
+        fail_cleanup,
+    )
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="status 1.*intentional missing unit",
+    ):
+        workspace_executor._run_systemd_service(
+            ["/usr/bin/true"],
+            timeout=1,
+            stdin=workspace_executor.subprocess.DEVNULL,
+            stdout=workspace_executor.subprocess.PIPE,
+            stderr=workspace_executor.subprocess.PIPE,
+        )
+
+
 def test_systemd_cgroup_verification_rejects_root_symlink(
     tmp_path,
     monkeypatch,
@@ -2276,6 +2310,7 @@ def test_http_runner_closes_session_when_service_cleanup_fails(
 
     def fail_start(module_name, holder):
         holder["state"] = {"process": object()}
+        raise RuntimeError("intentional application failure")
 
     def fail_stop(state):
         raise RuntimeError("intentional cleanup failure")
@@ -2288,8 +2323,9 @@ def test_http_runner_closes_session_when_service_cleanup_fails(
     try:
         runner.main()
     except RuntimeError as error:
+        assert "intentional application failure" in str(error)
         assert "intentional cleanup failure" in str(error)
     else:
-        raise AssertionError("Expected cleanup failure.")
+        raise AssertionError("Expected combined application and cleanup failure.")
 
     assert session_state["closed"] is True

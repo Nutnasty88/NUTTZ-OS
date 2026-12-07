@@ -474,19 +474,40 @@ def _run_systemd_service(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        _stop_and_verify_systemd_unit(unit, launcher)
+        try:
+            _stop_and_verify_systemd_unit(unit, launcher)
+        except BaseException as cleanup_error:
+            raise WorkspaceExecutionError(
+                "Systemd service timed out and cleanup verification "
+                f"also failed: {cleanup_error}"
+            ) from error
         raise subprocess.TimeoutExpired(
             service_command,
             timeout,
         ) from error
-    except BaseException:
-        _stop_and_verify_systemd_unit(unit, launcher)
+    except BaseException as error:
+        try:
+            _stop_and_verify_systemd_unit(unit, launcher)
+        except BaseException as cleanup_error:
+            raise WorkspaceExecutionError(
+                f"Systemd launch failed: {error}. Cleanup verification "
+                f"also failed: {cleanup_error}"
+            ) from error
         raise
 
     # --wait should return only after the transient service exits.
     # Explicitly stop and verify anyway, so cleanup is not inferred
     # from the launcher process's exit status.
-    _stop_and_verify_systemd_unit(unit, launcher)
+    try:
+        _stop_and_verify_systemd_unit(unit, launcher)
+    except BaseException as cleanup_error:
+        if launcher.returncode != 0:
+            raise WorkspaceExecutionError(
+                f"systemd-run exited with status {launcher.returncode}; "
+                "cleanup verification also failed: "
+                f"{cleanup_error}"
+            ) from cleanup_error
+        raise
 
     return subprocess.CompletedProcess(
         args=service_command,
