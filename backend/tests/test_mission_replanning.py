@@ -343,6 +343,128 @@ def test_replan_replaces_only_pending_tail_and_preserves_completed_work(
     assert approval_after["approved"] is False
 
 
+def test_replan_preserves_running_task_and_replaces_only_pending_tail(
+    tmp_path,
+    monkeypatch,
+):
+    mission_id, get_connection = _setup_database(
+        tmp_path,
+        monkeypatch,
+    )
+
+    conn = get_connection()
+
+    try:
+        conn.execute(
+            """
+            UPDATE mission_tasks
+            SET status='Running',
+                result='ACTIVE EXECUTION EVIDENCE',
+                execution_token='running-task-token',
+                started_at='2026-12-07 08:00:00'
+            WHERE mission_id=?
+              AND position=2
+            """,
+            (mission_id,),
+        )
+        conn.commit()
+
+        running_before = dict(
+            conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                  AND position=2
+                """,
+                (mission_id,),
+            ).fetchone()
+        )
+    finally:
+        conn.close()
+
+    approval = executor.approve_mission_plan(mission_id)
+    assert approval["approved"] is True
+
+    replacement_plan = (
+        "1. Build application\n"
+        "   Implement the application\n"
+        "2. Old verification\n"
+        "   Run the old verification\n"
+        "3. Verify fresh process\n"
+        "   Run deterministic verification in a fresh process\n"
+        "4. Final acceptance\n"
+        "   Run the final acceptance check"
+    )
+
+    replanned = executor.replan_pending_tasks(
+        mission_id,
+        replacement_plan,
+    )
+
+    assert [task["position"] for task in replanned] == [
+        1, 2, 3, 4
+    ]
+
+    conn = get_connection()
+
+    try:
+        after = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        mission = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions
+            WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    running_after = after[1]
+
+    for field in (
+        "id",
+        "position",
+        "title",
+        "instructions",
+        "status",
+        "result",
+        "execution_token",
+        "started_at",
+        "completed_at",
+    ):
+        assert running_after[field] == running_before[field]
+
+    assert running_after["status"] == "Running"
+    assert running_after["execution_token"] == "running-task-token"
+
+    new_pending = after[2:]
+    assert [task["title"] for task in new_pending] == [
+        "Verify fresh process",
+        "Final acceptance",
+    ]
+    assert all(task["status"] == "Pending" for task in new_pending)
+    assert all(task["execution_token"] is None for task in new_pending)
+
+    assert mission["approved_plan_fingerprint"] is None
+    assert mission["approved_at"] is None
+
+    approval_after = executor.get_mission_approval_status(mission_id)
+    assert approval_after["approved"] is False
+
 def test_replan_rejects_change_to_completed_prefix(
     tmp_path,
     monkeypatch,
