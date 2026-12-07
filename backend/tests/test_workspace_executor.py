@@ -1738,7 +1738,7 @@ def test_systemd_cleanup_accepts_stopped_service_states(
         launcher,
     )
 
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert launcher.communicate_calls == 1
 
 
@@ -1777,7 +1777,7 @@ def test_systemd_cleanup_accepts_empty_control_group_for_stopped_service(
         launcher,
     )
 
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert launcher.communicate_calls == 1
 
 
@@ -2329,3 +2329,127 @@ def test_http_runner_closes_session_when_service_cleanup_fails(
         raise AssertionError("Expected combined application and cleanup failure.")
 
     assert session_state["closed"] is True
+
+
+def test_systemd_cleanup_does_not_reset_failed_with_populated_cgroup(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "cgroup"
+    group = root / "nuttz-test"
+    group.mkdir(parents=True)
+    (group / "cgroup.procs").write_text("24680\n")
+    monkeypatch.setattr(workspace_executor, "CGROUP_ROOT", root)
+
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+        output = (
+            "ControlGroup=/nuttz-test\n"
+            if command[-1] == "ControlGroup"
+            else "ActiveState=inactive\n"
+        )
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+
+    monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
+
+    with pytest.raises(WorkspaceExecutionError, match="hierarchy still contains processes"):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service", FakeSystemdLauncher()
+        )
+
+    assert not any("reset-failed" in call for call in calls)
+
+
+def test_systemd_cleanup_reports_reset_failed_error(monkeypatch):
+    launcher = FakeSystemdLauncher()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+
+        if "reset-failed" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="reset failed"
+            )
+
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        output = (
+            "ControlGroup=\n"
+            if command[-1] == "ControlGroup"
+            else "ActiveState=inactive\n"
+        )
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+
+    monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
+
+    with pytest.raises(
+        WorkspaceExecutionError,
+        match="Could not clear systemd service failure state: reset failed",
+    ):
+        workspace_executor._stop_and_verify_systemd_unit(
+            "nuttz-workspace-test.service", launcher
+        )
+
+    assert any("reset-failed" in call for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("active_state", "should_raise"),
+    [
+        ("inactive", False),
+        ("failed", True),
+    ],
+)
+def test_systemd_cleanup_handles_unloaded_unit_only_when_inactive(
+    monkeypatch, active_state, should_raise
+):
+    def fake_run(command, **kwargs):
+        if "reset-failed" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command,
+                1,
+                stdout="",
+                stderr="Unit test.service not loaded.",
+            )
+
+        if "stop" in command:
+            return workspace_executor.subprocess.CompletedProcess(
+                command, 0, stdout="", stderr=""
+            )
+
+        output = (
+            "ControlGroup=\n"
+            if command[-1] == "ControlGroup"
+            else f"ActiveState={active_state}\n"
+        )
+        return workspace_executor.subprocess.CompletedProcess(
+            command, 0, stdout=output, stderr=""
+        )
+
+    monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
+
+    if should_raise:
+        with pytest.raises(
+            WorkspaceExecutionError,
+            match="Could not clear systemd service failure state",
+        ):
+            workspace_executor._stop_and_verify_systemd_unit(
+                "test.service", FakeSystemdLauncher()
+            )
+    else:
+        workspace_executor._stop_and_verify_systemd_unit(
+            "test.service", FakeSystemdLauncher()
+        )

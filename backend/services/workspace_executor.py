@@ -411,6 +411,30 @@ def _stop_and_verify_systemd_unit(
             "systemd could not confirm service stop: " + stop_error
         )
 
+    try:
+        reset = subprocess.run(
+            [SYSTEMD_CTL, "--user", "reset-failed", unit],
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMD_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkspaceExecutionError(
+            f"Could not clear systemd service failure state: {error}"
+        ) from error
+
+    if reset.returncode != 0:
+        reset_error = reset.stderr.strip() or "systemctl reset-failed failed."
+        if not (
+            "not loaded" in reset_error.lower()
+            and state == "inactive"
+        ):
+            raise WorkspaceExecutionError(
+                "Could not clear systemd service failure state: "
+                + reset_error
+            )
+
 
 def _run_systemd_service(
     command: list[str],
