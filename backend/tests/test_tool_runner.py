@@ -193,3 +193,55 @@ def test_safe_tool_normal_exit_kills_descendant(
     assert second_size == first_size, (
         "A descendant continued running after its parent exited."
     )
+
+
+def test_safe_tool_kills_child_that_creates_own_session(
+    monkeypatch,
+    tmp_path,
+):
+    pid_file = tmp_path / "escaped_child.pid"
+    ticks_file = tmp_path / "escaped_child_ticks.txt"
+
+    child_code = (
+        "import os, time\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        f"with open({str(ticks_file)!r}, 'a', buffering=1) as stream:\n"
+        "    while True:\n"
+        "        stream.write('tick\\n')\n"
+        "        time.sleep(0.05)\n"
+    )
+
+    parent_code = (
+        "import subprocess, sys, time, os\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "start_new_session=True)\n"
+        f"deadline = time.monotonic() + 3\n"
+        f"while not os.path.exists({str(pid_file)!r}):\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise RuntimeError('child did not start')\n"
+        "    time.sleep(0.01)\n"
+        "print('PARENT EXITING')\n"
+    )
+
+    _install_tool(monkeypatch, "python", ("-c", parent_code))
+
+    child_pid = None
+
+    try:
+        result = tool_runner.run_tool("test.tool")
+        assert result["status"] == "success"
+        child_pid = int(pid_file.read_text())
+
+        first_size = ticks_file.stat().st_size
+        time.sleep(0.3)
+        second_size = ticks_file.stat().st_size
+
+        assert second_size == first_size, (
+            "A child in its own session survived tool cleanup."
+        )
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, 9)
+            except ProcessLookupError:
+                pass

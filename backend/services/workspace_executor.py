@@ -444,6 +444,7 @@ def _run_systemd_service(
     stdout: Any,
     stderr: Any,
     input_data: bytes | None = None,
+    working_directory: str | None = None,
 ) -> subprocess.CompletedProcess:
     """
     Run an existing sandbox command inside a bounded transient
@@ -471,6 +472,11 @@ def _run_systemd_service(
         "--property=TimeoutStopSec=2s",
         "--property=SendSIGKILL=yes",
         f"--property=RuntimeMaxSec={runtime_limit}s",
+        *(
+            [f"--property=WorkingDirectory={working_directory}"]
+            if working_directory is not None
+            else []
+        ),
         "--wait",
         "--pipe",
         "--quiet",

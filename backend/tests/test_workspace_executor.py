@@ -2085,8 +2085,10 @@ def test_systemd_service_disables_cgroup_delegation(monkeypatch):
         stdin=workspace_executor.subprocess.DEVNULL,
         stdout=workspace_executor.subprocess.PIPE,
         stderr=workspace_executor.subprocess.PIPE,
+        working_directory="/tmp",
     )
 
+    assert "--property=WorkingDirectory=/tmp" in captured["command"]
     assert "--property=Delegate=no" in captured["command"]
     assert "--property=KillMode=control-group" in captured["command"]
     assert f"--property=TasksMax={workspace_executor.SYSTEMD_TASKS_MAX}" in (
