@@ -56,6 +56,40 @@ def _lease_timestamp(value: datetime) -> str:
     return value.isoformat(timespec="microseconds")
 
 
+def _return_mission_to_pending_if_owned(
+    mission_id: int,
+    owner_token: str,
+) -> bool:
+    """Return a safely stopped mission to Pending while its lease is owned."""
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            """
+            UPDATE missions
+            SET status='Pending', updated_at=?
+            WHERE id=?
+              AND status='Running'
+              AND EXISTS (
+                  SELECT 1 FROM mission_worker_leases
+                  WHERE mission_id=? AND owner_token=?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM mission_tasks
+                  WHERE mission_id=? AND status='Running'
+              )
+            """,
+            (_timestamp(), mission_id, mission_id, owner_token, mission_id),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def acquire_worker_lease(
     mission_id: int,
     lease_seconds: int = WORKER_LEASE_SECONDS,
@@ -560,6 +594,7 @@ def _run_worker(
                 return
 
     heartbeat_thread = None
+    return_to_pending = False
 
     try:
         # Enforce approval at the internal execution boundary.
@@ -595,6 +630,7 @@ def _run_worker(
                 total_tasks=total,
                 completed_tasks=completed,
             ):
+                return_to_pending = True
                 return
 
             pending_tasks = [
@@ -712,6 +748,7 @@ def _run_worker(
                 total_tasks=refreshed_total,
                 completed_tasks=refreshed_completed,
             ):
+                return_to_pending = True
                 return
 
             _update_state(
@@ -732,6 +769,7 @@ def _run_worker(
                         "Autonomous Worker paused after the current task."
                     ),
                 )
+                return_to_pending = True
                 return
 
     except Exception as error:
@@ -746,6 +784,24 @@ def _run_worker(
         heartbeat_stop.set()
         if heartbeat_thread is not None:
             heartbeat_thread.join(timeout=2.0)
+
+        with _state_lock:
+            if _worker_state["status"] == "Stopping":
+                _worker_state["status"] = "Paused"
+                _worker_state["last_message"] = (
+                    "Autonomous Worker is paused."
+                )
+                _worker_state["updated_at"] = _timestamp()
+                return_to_pending = True
+
+        if return_to_pending:
+            try:
+                _return_mission_to_pending_if_owned(
+                    mission_id,
+                    owner_token,
+                )
+            except Exception:
+                pass
 
         try:
             release_worker_lease(
