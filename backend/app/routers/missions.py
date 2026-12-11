@@ -301,9 +301,26 @@ def run_mission(mission_id: int):
     except Exception as error:
         fail_mission_stage("Executor task synchronization", error)
 
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            UPDATE missions
+            SET
+                status='Pending',
+                progress=20,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+            """,
+            (mission_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
     return {
         "success": True,
-        "message": f"Mission {mission_id} is now running.",
+        "message": f"Mission {mission_id} is ready for review and approval.",
         "planner": planner_result,
         "research": research_result,
         "tasks": tasks,

@@ -88,8 +88,8 @@ def test_run_mission_passes_plan_through_all_stages(tmp_path, monkeypatch):
     ]
 
     mission = read_mission(get_connection)
-    assert mission["status"] == "Running"
-    assert mission["progress"] == 10
+    assert mission["status"] == "Pending"
+    assert mission["progress"] == 20
 
 
 @pytest.mark.parametrize(
