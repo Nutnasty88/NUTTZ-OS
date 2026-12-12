@@ -630,7 +630,6 @@ def _run_worker(
                 total_tasks=total,
                 completed_tasks=completed,
             ):
-                return_to_pending = True
                 return
 
             pending_tasks = [
@@ -748,7 +747,6 @@ def _run_worker(
                 total_tasks=refreshed_total,
                 completed_tasks=refreshed_completed,
             ):
-                return_to_pending = True
                 return
 
             _update_state(
@@ -794,22 +792,62 @@ def _run_worker(
                 _worker_state["updated_at"] = _timestamp()
                 return_to_pending = True
 
+        cleanup_errors = []
+
         if return_to_pending:
             try:
-                _return_mission_to_pending_if_owned(
+                returned_to_pending = _return_mission_to_pending_if_owned(
                     mission_id,
                     owner_token,
                 )
-            except Exception:
-                pass
+                if not returned_to_pending:
+                    cleanup_errors.append(
+                        "Mission could not be returned to Pending; "
+                        "ownership or task-state checks failed."
+                    )
+            except Exception as error:
+                cleanup_errors.append(
+                    "Returning mission to Pending failed: "
+                    f"{type(error).__name__}: {error}"
+                )
 
         try:
-            release_worker_lease(
+            released = release_worker_lease(
                 mission_id,
                 owner_token,
             )
-        except Exception:
-            pass
+            if not released:
+                cleanup_errors.append(
+                    "Worker lease could not be released; "
+                    "lease ownership may have changed."
+                )
+        except Exception as error:
+            cleanup_errors.append(
+                "Releasing worker lease failed: "
+                f"{type(error).__name__}: {error}"
+            )
+
+        if cleanup_errors:
+            cleanup_detail = "Worker cleanup failed: " + "; ".join(
+                cleanup_errors
+            )
+
+            with _state_lock:
+                original_error = str(
+                    _worker_state.get("last_error") or ""
+                ).strip()
+
+                _worker_state["status"] = "Error"
+                _worker_state["current_task_id"] = None
+                _worker_state["last_error"] = (
+                    f"{original_error}; {cleanup_detail}"
+                    if original_error
+                    else cleanup_detail
+                )
+                _worker_state["last_message"] = (
+                    "Autonomous Worker encountered a cleanup failure."
+                )
+                _worker_state["updated_at"] = _timestamp()
 
         with _state_lock:
             if _worker_state["status"] == "Stopping":
