@@ -472,9 +472,25 @@ def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
     if not tasks:
         raise ValueError("The mission plan contained no executable tasks.")
 
+    # Local import avoids a circular dependency:
+    # autonomous_worker imports services.executor.
+    from services.autonomous_worker import ensure_worker_lease_table
+
+    ensure_worker_lease_table()
+
     conn = get_connection()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Manual synchronization is allowed only when no active worker
+        # lease owns this mission.
+        _assert_terminal_worker_ownership(
+            conn,
+            mission_id,
+            worker_owner_token=None,
+        )
+
         mission = conn.execute(
             """
             SELECT id, status
@@ -580,6 +596,11 @@ def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
         )
 
         conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
     finally:
         conn.close()
 
