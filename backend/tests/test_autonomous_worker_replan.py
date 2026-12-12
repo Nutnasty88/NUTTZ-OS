@@ -176,6 +176,7 @@ def test_run_worker_stops_before_claiming_second_task_on_replan(
 
     execute_calls = []
     released = []
+    lifecycle = []
 
     def fake_get_tasks(mission_id):
         assert mission_id == 17001
@@ -236,12 +237,24 @@ def test_run_worker_stops_before_claiming_second_task_on_replan(
             "owner_token": owner_token,
         },
     )
+    def fake_return_pending(mission_id, owner_token):
+        lifecycle.append("pending")
+        return True
+
+    def fake_release(mission_id, owner_token):
+        lifecycle.append("release")
+        released.append((mission_id, owner_token))
+        return True
+
+    monkeypatch.setattr(
+        autonomous_worker,
+        "_return_mission_to_pending_if_owned",
+        fake_return_pending,
+    )
     monkeypatch.setattr(
         autonomous_worker,
         "release_worker_lease",
-        lambda mission_id, owner_token: released.append(
-            (mission_id, owner_token)
-        ) or True,
+        fake_release,
     )
 
     monkeypatch.setattr(
@@ -266,6 +279,8 @@ def test_run_worker_stops_before_claiming_second_task_on_replan(
         (17001, "replan-test-owner"),
     ]
 
+    assert lifecycle == ["pending", "release"]
+
     state = autonomous_worker.get_worker_status()
 
     assert state["status"] == "Replan Required"
@@ -276,3 +291,87 @@ def test_run_worker_stops_before_claiming_second_task_on_replan(
     assert "remaining checks use old contract." in state["last_message"]
 
     assert task_reads == []
+
+
+def test_run_worker_persists_pause_before_releasing_lease(monkeypatch):
+    from services import executor
+
+    task_pending = {
+        "id": 101,
+        "mission_id": 17002,
+        "position": 1,
+        "title": "Inspect service",
+        "instructions": "Inspect the service.",
+        "status": "Pending",
+        "result": "",
+    }
+    task_completed = {
+        **task_pending,
+        "status": "Completed",
+        "result": "Inspection completed.",
+    }
+
+    task_reads = [
+        [task_pending],
+        [task_completed],
+    ]
+    lifecycle = []
+
+    monkeypatch.setattr(
+        autonomous_worker, "get_tasks",
+        lambda mission_id: task_reads.pop(0),
+    )
+    monkeypatch.setattr(
+        autonomous_worker, "execute_next_task",
+        lambda mission_id, worker_owner_token=None: {
+            "mission_id": mission_id,
+            "task_id": 101,
+            "position": 1,
+            "title": "Inspect service",
+            "status": "Completed",
+            "replan_advisory": {"recommended": False},
+        },
+    )
+    monkeypatch.setattr(
+        executor, "detect_pending_replan_need",
+        lambda tasks: None,
+    )
+    monkeypatch.setattr(
+        executor, "acknowledge_applied_replan_evidence",
+        lambda mission_id, advisory: advisory,
+    )
+    monkeypatch.setattr(
+        autonomous_worker, "renew_worker_lease",
+        lambda mission_id, owner_token: True,
+    )
+    monkeypatch.setattr(
+        autonomous_worker, "_return_mission_to_pending_if_owned",
+        lambda mission_id, owner_token: lifecycle.append("pending") or True,
+    )
+    monkeypatch.setattr(
+        autonomous_worker, "release_worker_lease",
+        lambda mission_id, owner_token: lifecycle.append("release") or True,
+    )
+    monkeypatch.setattr(
+        autonomous_worker._stop_event, "wait",
+        lambda delay: True,
+    )
+    monkeypatch.setattr(
+        autonomous_worker, "require_mission_plan_approval",
+        lambda mission_id: {"approved": True},
+    )
+
+    autonomous_worker._stop_event.clear()
+
+    autonomous_worker._run_worker(
+        17002,
+        0,
+        "pause-test-owner",
+    )
+
+    assert lifecycle == ["pending", "release"]
+    assert task_reads == []
+
+    state = autonomous_worker.get_worker_status()
+    assert state["status"] == "Paused"
+    assert state["current_task_id"] is None
