@@ -363,3 +363,89 @@ def test_completion_rejects_replaced_worker(
 
     assert mission["status"] == "Running"
     assert mission["progress"] == 100
+
+
+def test_report_error_transition_rolls_back_unexpected_exception(
+    tmp_path,
+    monkeypatch,
+):
+    get_connection = _setup_database(tmp_path, monkeypatch)
+
+    def fail_after_write(conn, mission_id, worker_owner_token):
+        conn.execute(
+            "UPDATE missions SET status='Transient' WHERE id=?",
+            (mission_id,),
+        )
+        raise RuntimeError("simulated ownership-check failure")
+
+    monkeypatch.setattr(
+        executor,
+        "_assert_terminal_worker_ownership",
+        fail_after_write,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="simulated ownership-check failure",
+    ):
+        executor.mark_mission_report_error(
+            MISSION_ID,
+            worker_owner_token=WORKER_TOKEN,
+        )
+
+    conn = get_connection()
+    try:
+        mission = conn.execute(
+            "SELECT status, progress FROM missions WHERE id=?",
+            (MISSION_ID,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert mission["status"] == "Running"
+    assert mission["progress"] == 100
+
+
+def test_completion_transition_rolls_back_unexpected_exception(
+    tmp_path,
+    monkeypatch,
+):
+    get_connection = _setup_database(tmp_path, monkeypatch)
+
+    def fail_after_write(conn, mission_id, worker_owner_token):
+        conn.execute(
+            """
+            UPDATE missions
+            SET status='Transient', progress=1
+            WHERE id=?
+            """,
+            (mission_id,),
+        )
+        raise RuntimeError("simulated ownership-check failure")
+
+    monkeypatch.setattr(
+        executor,
+        "_assert_terminal_worker_ownership",
+        fail_after_write,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="simulated ownership-check failure",
+    ):
+        executor.finalize_mission_completion(
+            MISSION_ID,
+            worker_owner_token=WORKER_TOKEN,
+        )
+
+    conn = get_connection()
+    try:
+        mission = conn.execute(
+            "SELECT status, progress FROM missions WHERE id=?",
+            (MISSION_ID,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert mission["status"] == "Running"
+    assert mission["progress"] == 100

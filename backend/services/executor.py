@@ -5893,34 +5893,37 @@ def mark_mission_report_error(
     conn = get_connection()
 
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
 
-        _assert_terminal_worker_ownership(
-            conn,
-            mission_id,
-            worker_owner_token,
-        )
-
-        cursor = conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Report Error',
-                progress=100,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-
-        if cursor.rowcount != 1:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} Report Error transition failed."
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
             )
 
-        conn.commit()
+            cursor = conn.execute(
+                """
+                UPDATE missions
+                SET
+                    status='Report Error',
+                    progress=100,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (mission_id,),
+            )
 
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} Report Error transition failed."
+                )
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
 
@@ -5950,122 +5953,125 @@ def finalize_mission_completion(
     conn = get_connection()
 
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
 
-        _assert_terminal_worker_ownership(
-            conn,
-            mission_id,
-            worker_owner_token,
-        )
-
-        mission = conn.execute(
-            """
-            SELECT
-                id,
-                status,
-                progress
-            FROM missions
-            WHERE id=?
-            """,
-            (mission_id,),
-        ).fetchone()
-
-        if mission is None:
-            conn.rollback()
-            raise ValueError(
-                f"Mission {mission_id} was not found."
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
             )
 
-        if (
-            required_status is not None
-            and mission["status"] != required_status
-        ):
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} cannot be finalized from "
-                f"status {mission['status']!r}; expected "
-                f"{required_status!r}."
+            mission = conn.execute(
+                """
+                SELECT
+                    id,
+                    status,
+                    progress
+                FROM missions
+                WHERE id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            if mission is None:
+                conn.rollback()
+                raise ValueError(
+                    f"Mission {mission_id} was not found."
+                )
+
+            if (
+                required_status is not None
+                and mission["status"] != required_status
+            ):
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} cannot be finalized from "
+                    f"status {mission['status']!r}; expected "
+                    f"{required_status!r}."
+                )
+
+            counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_tasks,
+                    SUM(
+                        CASE
+                            WHEN status='Completed' THEN 1
+                            ELSE 0
+                        END
+                    ) AS completed_tasks
+                FROM mission_tasks
+                WHERE mission_id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            total_tasks = int(counts["total_tasks"] or 0)
+            completed_tasks = int(
+                counts["completed_tasks"] or 0
             )
 
-        counts = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_tasks,
-                SUM(
-                    CASE
-                        WHEN status='Completed' THEN 1
-                        ELSE 0
-                    END
-                ) AS completed_tasks
-            FROM mission_tasks
-            WHERE mission_id=?
-            """,
-            (mission_id,),
-        ).fetchone()
+            if total_tasks == 0:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} cannot be completed because "
+                    "it has no execution tasks."
+                )
 
-        total_tasks = int(counts["total_tasks"] or 0)
-        completed_tasks = int(
-            counts["completed_tasks"] or 0
-        )
+            if completed_tasks != total_tasks:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion was rejected "
+                    "because its current task set is no longer fully "
+                    f"completed ({completed_tasks}/{total_tasks})."
+                )
 
-        if total_tasks == 0:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} cannot be completed because "
-                "it has no execution tasks."
+            deliverable = conn.execute(
+                """
+                SELECT
+                    status,
+                    content
+                FROM mission_deliverables
+                WHERE mission_id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            if (
+                deliverable is None
+                or deliverable["status"] != "Ready"
+                or not str(deliverable["content"] or "").strip()
+            ):
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion was rejected "
+                    "because a Ready, non-empty final deliverable "
+                    "is required."
+                )
+
+            cursor = conn.execute(
+                """
+                UPDATE missions
+                SET
+                    status='Completed',
+                    progress=100,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (mission_id,),
             )
 
-        if completed_tasks != total_tasks:
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion transition failed."
+                )
+
+            conn.commit()
+        except Exception:
             conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion was rejected "
-                "because its current task set is no longer fully "
-                f"completed ({completed_tasks}/{total_tasks})."
-            )
-
-        deliverable = conn.execute(
-            """
-            SELECT
-                status,
-                content
-            FROM mission_deliverables
-            WHERE mission_id=?
-            """,
-            (mission_id,),
-        ).fetchone()
-
-        if (
-            deliverable is None
-            or deliverable["status"] != "Ready"
-            or not str(deliverable["content"] or "").strip()
-        ):
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion was rejected "
-                "because a Ready, non-empty final deliverable "
-                "is required."
-            )
-
-        cursor = conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Completed',
-                progress=100,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-
-        if cursor.rowcount != 1:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion transition failed."
-            )
-
-        conn.commit()
-
+            raise
     finally:
         conn.close()
 
