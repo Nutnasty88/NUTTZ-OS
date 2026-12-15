@@ -105,6 +105,7 @@ def ensure_research_table() -> None:
 def save_research_report(
     mission_id: int,
     report: dict[str, Any],
+    preparation_owner_token: str | None = None,
 ) -> None:
     _validate_mission_id(mission_id)
     report = _normalize_research_report(report)
@@ -112,6 +113,16 @@ def save_research_report(
     ensure_research_table()
     conn = get_connection()
     try:
+        if preparation_owner_token is not None:
+            from services.preparation_lease import assert_preparation_lease
+
+            conn.execute("BEGIN IMMEDIATE")
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                preparation_owner_token,
+            )
+
         conn.execute(
             """
             INSERT INTO mission_research
@@ -132,6 +143,10 @@ def save_research_report(
             (mission_id, MODEL, json.dumps(report)),
         )
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -184,6 +199,7 @@ def research(
     mission_id: int,
     mission_title: str,
     mission_plan: str | None = None,
+    preparation_owner_token: str | None = None,
 ) -> dict[str, Any]:
     _validate_mission_id(mission_id)
 
@@ -250,7 +266,11 @@ Return JSON only, using this exact structure:
             )
 
         report = _parse_research_response(payload["response"])
-        save_research_report(mission_id, report)
+        save_research_report(
+            mission_id,
+            report,
+            preparation_owner_token=preparation_owner_token,
+        )
 
     except Exception as error:
         log_event(

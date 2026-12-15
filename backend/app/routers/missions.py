@@ -40,6 +40,12 @@ from services.autonomous_worker import (
     release_worker_lease,
     start_worker,
 )
+from services.preparation_lease import (
+    PreparationLeaseHeartbeat,
+    acquire_preparation_lease,
+    assert_preparation_lease,
+    release_preparation_lease,
+)
 from services.workspace_executor import (
     WorkspaceExecutionError,
     launch_verified_project,
@@ -200,8 +206,8 @@ def create_mission(mission: MissionCreate):
 
 @router.post("/{mission_id}/run")
 def run_mission(mission_id: int):
+    # Initial read preserves the existing 404 and Evidence Gate responses.
     conn = get_connection()
-
     try:
         mission = conn.execute(
             """
@@ -228,38 +234,64 @@ def run_mission(mission_id: int):
                 ),
             )
 
-        conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Running',
-                progress=10,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-        conn.commit()
+        mission_title = mission["title"]
     finally:
         conn.close()
 
-    def fail_mission_stage(stage: str, error: Exception) -> None:
+    # Acquire ownership before changing mission state or starting agents.
+    try:
+        lease = acquire_preparation_lease(mission_id)
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=str(error),
+        ) from error
+
+    owner_token = lease["owner_token"]
+    heartbeat = PreparationLeaseHeartbeat(
+        mission_id,
+        owner_token,
+    )
+    def set_owned_status(status: str, progress: int) -> None:
+        heartbeat.raise_if_lost()
+
         conn = get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                owner_token,
+            )
             conn.execute(
                 """
                 UPDATE missions
                 SET
-                    status='Error',
-                    progress=0,
+                    status=?,
+                    progress=?,
                     updated_at=CURRENT_TIMESTAMP
                 WHERE id=?
                 """,
-                (mission_id,),
+                (status, progress, mission_id),
             )
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
+
+    def fail_mission_stage(stage: str, error: Exception) -> None:
+        try:
+            set_owned_status("Error", 0)
+        except Exception as ownership_error:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Mission {mission_id} preparation ownership was lost. "
+                    "The mission status was not overwritten."
+                ),
+            ) from ownership_error
 
         raise HTTPException(
             status_code=500,
@@ -267,64 +299,130 @@ def run_mission(mission_id: int):
         ) from error
 
     try:
-        planner_result = create_plan(mission_id)
-    except Exception as error:
-        fail_mission_stage("Planner Agent", error)
+        heartbeat.start()
 
-    mission_plan = (
-        planner_result.get("plan")
-        if isinstance(planner_result, dict)
-        else None
-    )
-    if not isinstance(mission_plan, str) or not mission_plan.strip():
-        fail_mission_stage(
-            "Planner Agent",
-            ValueError("Planner returned an empty or invalid plan."),
+        # Recheck status after acquiring the lease. A concurrent request
+        # may have changed it between the initial read and acquisition.
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                owner_token,
+            )
+
+            current = conn.execute(
+                "SELECT status FROM missions WHERE id=?",
+                (mission_id,),
+            ).fetchone()
+
+            if current is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Mission {mission_id} was not found.",
+                )
+
+            if current["status"] == "Blocked":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Mission {mission_id} is blocked by the Evidence "
+                        "Gate. Resolve or explicitly reset the blocked "
+                        "task before running the mission again."
+                    ),
+                )
+
+            conn.execute(
+                """
+                UPDATE missions
+                SET
+                    status='Running',
+                    progress=10,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (mission_id,),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        heartbeat.raise_if_lost()
+
+        try:
+            planner_result = create_plan(
+                mission_id,
+                preparation_owner_token=owner_token,
+            )
+        except Exception as error:
+            fail_mission_stage("Planner Agent", error)
+
+        heartbeat.raise_if_lost()
+
+        mission_plan = (
+            planner_result.get("plan")
+            if isinstance(planner_result, dict)
+            else None
         )
+        if not isinstance(mission_plan, str) or not mission_plan.strip():
+            fail_mission_stage(
+                "Planner Agent",
+                ValueError("Planner returned an empty or invalid plan."),
+            )
 
-    try:
-        validate_plan_tasks(mission_plan)
-    except Exception as error:
-        fail_mission_stage("Planner Agent", error)
+        try:
+            validate_plan_tasks(mission_plan)
+        except Exception as error:
+            fail_mission_stage("Planner Agent", error)
 
-    try:
-        research_result = research(
-            mission_id,
-            mission["title"],
-            mission_plan=mission_plan,
-        )
-    except Exception as error:
-        fail_mission_stage("Researcher Agent", error)
+        heartbeat.raise_if_lost()
 
-    try:
-        tasks = sync_tasks(mission_id, mission_plan)
-    except Exception as error:
-        fail_mission_stage("Executor task synchronization", error)
+        try:
+            research_result = research(
+                mission_id,
+                mission_title,
+                mission_plan=mission_plan,
+                preparation_owner_token=owner_token,
+            )
+        except Exception as error:
+            fail_mission_stage("Researcher Agent", error)
 
-    conn = get_connection()
-    try:
-        conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Pending',
-                progress=20,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-        conn.commit()
+        heartbeat.raise_if_lost()
+
+        try:
+            tasks = sync_tasks(
+                mission_id,
+                mission_plan,
+                preparation_owner_token=owner_token,
+            )
+        except Exception as error:
+            fail_mission_stage(
+                "Executor task synchronization",
+                error,
+            )
+
+        heartbeat.raise_if_lost()
+        set_owned_status("Pending", 20)
+
+        return {
+            "success": True,
+            "message": (
+                f"Mission {mission_id} is ready for review and approval."
+            ),
+            "planner": planner_result,
+            "research": research_result,
+            "tasks": tasks,
+        }
+
     finally:
-        conn.close()
-
-    return {
-        "success": True,
-        "message": f"Mission {mission_id} is ready for review and approval.",
-        "planner": planner_result,
-        "research": research_result,
-        "tasks": tasks,
-    }
+        try:
+            heartbeat.stop()
+        finally:
+            release_preparation_lease(mission_id, owner_token)
 
 
 @router.get("/{mission_id}/replan/advisory")

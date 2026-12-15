@@ -34,7 +34,8 @@ def setup_researcher(monkeypatch, response_text):
     monkeypatch.setattr(
         researcher,
         "save_research_report",
-        lambda mission_id, report: saved.append((mission_id, report)),
+        lambda mission_id, report, preparation_owner_token=None:
+            saved.append((mission_id, report)),
     )
     monkeypatch.setattr(
         researcher.requests,

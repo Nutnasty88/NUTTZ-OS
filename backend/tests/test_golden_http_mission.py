@@ -4,6 +4,7 @@ import sqlite3
 from app.services import events
 from app.services import reporter
 from services import autonomous_worker
+from services import preparation_lease
 from services import builder
 from services import executor
 from services import workspace_executor
@@ -288,6 +289,7 @@ def test_golden_9916_http_service_mission(
 
     for module in (
         autonomous_worker,
+        preparation_lease,
         executor,
         reporter,
         events,

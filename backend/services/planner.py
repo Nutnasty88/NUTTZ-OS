@@ -151,6 +151,7 @@ def _validate_http_service_plan(
 def create_plan(
     mission_id: int,
     revision_feedback: str | None = None,
+    preparation_owner_token: str | None = None,
 ) -> dict[str, Any]:
     log_event(
     mission_id,
@@ -386,6 +387,16 @@ Return only the corrected complete plan.
     conn = get_connection()
 
     try:
+        if preparation_owner_token is not None:
+            from services.preparation_lease import assert_preparation_lease
+
+            conn.execute("BEGIN IMMEDIATE")
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                preparation_owner_token,
+            )
+
         conn.execute(
             """
             INSERT INTO mission_plans
@@ -418,6 +429,10 @@ Return only the corrected complete plan.
         )
 
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 

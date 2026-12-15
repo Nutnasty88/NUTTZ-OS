@@ -3,6 +3,7 @@ import sqlite3
 from app.services import events
 from app.services import reporter
 from services import autonomous_worker
+from services import preparation_lease
 from services import executor
 
 
@@ -142,6 +143,7 @@ def test_golden_worker_completes_tasks_and_deliverable(
 
     for module in (
         autonomous_worker,
+        preparation_lease,
         executor,
         reporter,
         events,

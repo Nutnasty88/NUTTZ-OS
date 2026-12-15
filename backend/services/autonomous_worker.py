@@ -94,6 +94,12 @@ def acquire_worker_lease(
     mission_id: int,
     lease_seconds: int = WORKER_LEASE_SECONDS,
 ) -> dict[str, Any]:
+    from services.preparation_lease import (
+        assert_no_active_preparation_lease,
+        ensure_preparation_lease_table,
+    )
+
+    ensure_preparation_lease_table()
     ensure_worker_lease_table()
 
     owner_token = uuid.uuid4().hex
@@ -104,6 +110,8 @@ def acquire_worker_lease(
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        assert_no_active_preparation_lease(conn, mission_id)
 
         existing = conn.execute(
             """

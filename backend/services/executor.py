@@ -463,7 +463,11 @@ def validate_plan_tasks(plan: str) -> list[dict[str, Any]]:
     return tasks
 
 
-def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
+def sync_tasks(
+    mission_id: int,
+    plan: str,
+    preparation_owner_token: str | None = None,
+) -> list[dict[str, Any]]:
     ensure_task_table()
     ensure_mission_approval_columns()
 
@@ -478,10 +482,24 @@ def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
 
     ensure_worker_lease_table()
 
+    if preparation_owner_token is not None:
+        from services.preparation_lease import ensure_preparation_lease_table
+
+        ensure_preparation_lease_table()
+
     conn = get_connection()
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        if preparation_owner_token is not None:
+            from services.preparation_lease import assert_preparation_lease
+
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                preparation_owner_token,
+            )
 
         # Manual synchronization is allowed only when no active worker
         # lease owns this mission.
