@@ -7214,10 +7214,22 @@ def replan_pending_tasks(
             "contiguous and start at 1."
         )
 
+    # Ensure the lease table exists before opening the replan transaction.
+    from services.autonomous_worker import ensure_worker_lease_table
+
+    ensure_worker_lease_table()
+
     conn = get_connection()
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        # Serialize this check with worker lease acquisition.
+        _assert_terminal_worker_ownership(
+            conn,
+            mission_id,
+            worker_owner_token=None,
+        )
 
         mission = conn.execute(
             """

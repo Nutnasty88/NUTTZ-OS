@@ -1,8 +1,9 @@
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services import executor
+from services import autonomous_worker, executor
 
 
 def _setup_database(tmp_path, monkeypatch):
@@ -179,8 +180,14 @@ def _setup_database(tmp_path, monkeypatch):
         "get_connection",
         get_connection,
     )
+    monkeypatch.setattr(
+        autonomous_worker,
+        "get_connection",
+        get_connection,
+    )
 
     executor.ensure_mission_approval_columns()
+    autonomous_worker.ensure_worker_lease_table()
 
     return mission_id, get_connection
 
@@ -2364,3 +2371,123 @@ def test_replan_detector_ignores_old_marker_after_newer_normal_completion():
     assert detection["triggering_evidence"] == ""
     assert detection["triggering_task"] is None
     assert detection["pending_tasks"] == [tasks[2]]
+
+
+def test_replan_rejects_active_worker_lease_without_mutation(
+    tmp_path,
+    monkeypatch,
+):
+    mission_id, get_connection = _setup_database(
+        tmp_path,
+        monkeypatch,
+    )
+
+    approval = executor.approve_mission_plan(mission_id)
+    assert approval["approved"] is True
+
+    executor.ensure_mission_replan_history_table()
+
+    conn = get_connection()
+    try:
+        before_tasks = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        before_plan = conn.execute(
+            "SELECT plan FROM mission_plans WHERE mission_id=?",
+            (mission_id,),
+        ).fetchone()["plan"]
+
+        before_approval = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+
+        now = datetime.now(timezone.utc)
+        conn.execute(
+            """
+            INSERT INTO mission_worker_leases (
+                mission_id, owner_token, acquired_at,
+                heartbeat_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                mission_id,
+                "active-replan-test-worker",
+                now.isoformat(),
+                now.isoformat(),
+                (now + timedelta(minutes=5)).isoformat(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    replacement_plan = (
+        "1. Build application\n"
+        "   Implement the application\n"
+        "2. New verification\n"
+        "   Run the new verification\n"
+        "3. New final check\n"
+        "   Run the new final check"
+    )
+
+    with pytest.raises(RuntimeError, match="active worker lease"):
+        executor.replan_pending_tasks(mission_id, replacement_plan)
+
+    conn = get_connection()
+    try:
+        after_tasks = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        after_plan = conn.execute(
+            "SELECT plan FROM mission_plans WHERE mission_id=?",
+            (mission_id,),
+        ).fetchone()["plan"]
+
+        after_approval = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+
+        history_count = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM mission_replan_history
+            WHERE mission_id=?
+            """,
+            (mission_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert after_tasks == before_tasks
+    assert after_plan == before_plan
+    assert dict(after_approval) == dict(before_approval)
+    assert history_count == 0

@@ -871,17 +871,42 @@ def revise_mission_plan(
         )
 
     try:
-        invalidate_mission_plan_approval(mission_id)
+        preparation_lease = acquire_preparation_lease(
+            mission_id
+        )
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=str(error),
+        ) from error
+
+    owner_token = preparation_lease["owner_token"]
+    heartbeat = PreparationLeaseHeartbeat(
+        mission_id,
+        owner_token,
+    )
+
+    try:
+        heartbeat.start()
+        heartbeat.raise_if_lost()
 
         planner_result = create_plan(
             mission_id,
             revision_feedback=feedback,
+            preparation_owner_token=owner_token,
         )
+
+        heartbeat.raise_if_lost()
+
+        invalidate_mission_plan_approval(mission_id)
 
         revised_tasks = sync_tasks(
             mission_id,
             planner_result["plan"],
+            preparation_owner_token=owner_token,
         )
+
+        heartbeat.raise_if_lost()
 
         approval = get_mission_approval_status(
             mission_id
@@ -907,6 +932,14 @@ def revise_mission_plan(
             status_code=500,
             detail=f"Plan revision failed: {error}",
         ) from error
+    finally:
+        try:
+            heartbeat.stop()
+        finally:
+            release_preparation_lease(
+                mission_id,
+                owner_token,
+            )
 
     return {
         "success": True,
