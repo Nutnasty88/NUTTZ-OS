@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.services import reporter
+from services import executor
 
 
 MISSION_ID = 19001
@@ -59,6 +60,7 @@ def _setup_database(tmp_path, monkeypatch):
         conn.close()
 
     monkeypatch.setattr(reporter, "get_connection", get_connection)
+    monkeypatch.setattr(executor, "get_connection", get_connection)
     monkeypatch.setattr(
         reporter,
         "log_event",
@@ -242,3 +244,122 @@ def test_reporter_rejects_stale_worker_before_deliverable_write(
         assert row["claims_json"] == '[{"existing":true}]'
     else:
         assert row is None
+
+
+
+def _insert_replacement_worker_lease(get_connection):
+    now = datetime.now(timezone.utc)
+    timestamp = now.isoformat(timespec="microseconds")
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO mission_worker_leases (
+                mission_id, owner_token, acquired_at,
+                heartbeat_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                MISSION_ID,
+                "replacement-worker-token",
+                timestamp,
+                timestamp,
+                (now + timedelta(minutes=5)).isoformat(
+                    timespec="microseconds"
+                ),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_report_error_transition_rejects_replaced_worker(
+    tmp_path,
+    monkeypatch,
+):
+    get_connection = _setup_database(tmp_path, monkeypatch)
+    _insert_replacement_worker_lease(get_connection)
+
+    with pytest.raises(
+        RuntimeError,
+        match="worker ownership was lost",
+    ):
+        executor.mark_mission_report_error(
+            MISSION_ID,
+            worker_owner_token=WORKER_TOKEN,
+        )
+
+    conn = get_connection()
+    try:
+        mission = conn.execute(
+            "SELECT status, progress FROM missions WHERE id=?",
+            (MISSION_ID,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert mission["status"] == "Running"
+    assert mission["progress"] == 100
+
+
+def test_completion_rejects_replaced_worker(
+    tmp_path,
+    monkeypatch,
+):
+    get_connection = _setup_database(tmp_path, monkeypatch)
+
+    executor.ensure_task_table()
+    reporter.ensure_deliverable_table()
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO mission_tasks (
+                mission_id, position, title, instructions,
+                status, result
+            )
+            VALUES (?, 1, 'Completed task', 'Verify output',
+                    'Completed', 'Task verified.')
+            """,
+            (MISSION_ID,),
+        )
+        conn.execute(
+            """
+            INSERT INTO mission_deliverables (
+                mission_id, model, status, content, claims_json
+            )
+            VALUES (?, 'test-model', 'Ready',
+                    'Verified final deliverable.', '[]')
+            """,
+            (MISSION_ID,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _insert_replacement_worker_lease(get_connection)
+
+    with pytest.raises(
+        RuntimeError,
+        match="worker ownership was lost",
+    ):
+        executor.finalize_mission_completion(
+            MISSION_ID,
+            worker_owner_token=WORKER_TOKEN,
+        )
+
+    conn = get_connection()
+    try:
+        mission = conn.execute(
+            "SELECT status, progress FROM missions WHERE id=?",
+            (MISSION_ID,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert mission["status"] == "Running"
+    assert mission["progress"] == 100
