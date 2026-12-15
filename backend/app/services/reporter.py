@@ -1293,42 +1293,48 @@ Rules:
         conn = get_connection()
 
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
 
-            _assert_terminal_worker_ownership(
-                conn,
-                mission_id,
-                worker_owner_token,
-            )
+                _assert_terminal_worker_ownership(
+                    conn,
+                    mission_id,
+                    worker_owner_token,
+                )
 
-            conn.execute(
-                """
-                INSERT INTO mission_deliverables
+                conn.execute(
+                    """
+                    INSERT INTO mission_deliverables
+                        (
+                            mission_id,
+                            model,
+                            status,
+                            content,
+                            claims_json
+                        )
+                    VALUES
+                        (?, ?, 'Ready', ?, ?)
+                    ON CONFLICT(mission_id)
+                    DO UPDATE SET
+                        model=excluded.model,
+                        status='Ready',
+                        content=excluded.content,
+                        claims_json=excluded.claims_json,
+                        updated_at=CURRENT_TIMESTAMP
+                    """,
                     (
                         mission_id,
-                        model,
-                        status,
-                        content,
-                        claims_json
-                    )
-                VALUES
-                    (?, ?, 'Ready', ?, ?)
-                ON CONFLICT(mission_id)
-                DO UPDATE SET
-                    model=excluded.model,
-                    status='Ready',
-                    content=excluded.content,
-                    claims_json=excluded.claims_json,
-                    updated_at=CURRENT_TIMESTAMP
-                """,
-                (
-                    mission_id,
-                    REPORTER_MODEL,
-                    deliverable_content,
-                    claims_json,
-                ),
-            )
-            conn.commit()
+                        REPORTER_MODEL,
+                        deliverable_content,
+                        claims_json,
+                    ),
+                )
+                conn.commit()
+
+            except Exception:
+                conn.rollback()
+                raise
+
         finally:
             conn.close()
 
