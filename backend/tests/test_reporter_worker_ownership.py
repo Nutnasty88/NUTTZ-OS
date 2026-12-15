@@ -46,6 +46,17 @@ def _setup_database(tmp_path, monkeypatch):
                     ON DELETE CASCADE
             );
 
+            CREATE TABLE mission_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mission_id INTEGER NOT NULL,
+                agent TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (mission_id)
+                    REFERENCES missions(id)
+                    ON DELETE CASCADE
+            );
             INSERT INTO missions (
                 id, title, status, progress, assigned_agent, priority
             )
@@ -233,6 +244,16 @@ def test_reporter_rejects_stale_worker_before_deliverable_write(
             """,
             (MISSION_ID,),
         ).fetchone()
+
+        events = conn.execute(
+            """
+            SELECT agent, event_type, message
+            FROM mission_events
+            WHERE mission_id=?
+            ORDER BY id
+            """,
+            (MISSION_ID,),
+        ).fetchall()
     finally:
         conn.close()
 
@@ -245,6 +266,71 @@ def test_reporter_rejects_stale_worker_before_deliverable_write(
     else:
         assert row is None
 
+    assert events == []
+
+
+def test_reporter_event_is_written_for_current_worker(
+    tmp_path,
+    monkeypatch,
+):
+    get_connection = _setup_database(tmp_path, monkeypatch)
+
+    now = datetime.now(timezone.utc)
+    timestamp = now.isoformat(timespec="microseconds")
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO mission_worker_leases (
+                mission_id,
+                owner_token,
+                acquired_at,
+                heartbeat_at,
+                expires_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                MISSION_ID,
+                WORKER_TOKEN,
+                timestamp,
+                timestamp,
+                (now + timedelta(minutes=5)).isoformat(
+                    timespec="microseconds"
+                ),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    reporter._log_reporter_event(
+        MISSION_ID,
+        "started",
+        "Reporter started final deliverable",
+        WORKER_TOKEN,
+    )
+
+    conn = get_connection()
+    try:
+        events = conn.execute(
+            """
+            SELECT agent, event_type, message
+            FROM mission_events
+            WHERE mission_id=?
+            """,
+            (MISSION_ID,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert len(events) == 1
+    assert events[0]["agent"] == "Reporter"
+    assert events[0]["event_type"] == "started"
+    assert events[0]["message"] == (
+        "Reporter started final deliverable"
+    )
 
 
 def _insert_replacement_worker_lease(get_connection):
