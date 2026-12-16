@@ -12,12 +12,60 @@ from app.services.reporter import (
     get_deliverable,
 )
 from services.executor import (
+    _assert_terminal_worker_ownership,
     mark_mission_report_error,
     execute_next_task,
     finalize_mission_completion,
     get_tasks,
     require_mission_plan_approval,
 )
+
+
+def _log_worker_event(
+    mission_id: int,
+    event_type: str,
+    message: str,
+    worker_owner_token: str | None,
+) -> None:
+    """Write a worker event only while the supplied worker owns the mission."""
+    if worker_owner_token is None:
+        log_event(
+            mission_id,
+            "Autonomous Worker",
+            event_type,
+            message,
+        )
+        return
+
+    conn = get_connection()
+
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
+            )
+
+            conn.execute(
+                """
+                INSERT INTO mission_events (
+                    mission_id,
+                    agent,
+                    event_type,
+                    message
+                )
+                VALUES (?, 'Autonomous Worker', ?, ?)
+                """,
+                (mission_id, event_type, message),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
 
 WORKER_LEASE_SECONDS = 30
@@ -511,11 +559,11 @@ def _complete_mission(
 ) -> None:
     """Finalize a verified mission and generate its deliverable."""
 
-    log_event(
+    _log_worker_event(
         mission_id,
-        "Autonomous Worker",
         "reporting",
         "All verified tasks completed. Reporter is generating the final deliverable.",
+        worker_owner_token,
     )
 
     deliverable = get_deliverable(mission_id)
@@ -536,15 +584,18 @@ def _complete_mission(
                 worker_owner_token=worker_owner_token,
             )
 
-            log_event(
-                mission_id,
-                "Autonomous Worker",
-                "error",
-                (
-                    "All mission tasks completed, but final deliverable "
-                    f"generation failed: {error}"
-                ),
-            )
+            try:
+                _log_worker_event(
+                    mission_id,
+                    "error",
+                    (
+                        "All mission tasks completed, but final deliverable "
+                        f"generation failed: {error}"
+                    ),
+                    worker_owner_token,
+                )
+            except Exception:
+                pass
 
             raise RuntimeError(
                 "Mission tasks completed successfully, but Reporter "
@@ -561,15 +612,18 @@ def _complete_mission(
         worker_owner_token=worker_owner_token,
     )
 
-    log_event(
-        mission_id,
-        "Autonomous Worker",
-        "completed",
-        (
-            "All verified mission tasks completed and the final "
-            "Reporter deliverable was created."
-        ),
-    )
+    try:
+        _log_worker_event(
+            mission_id,
+            "completed",
+            (
+                "All verified mission tasks completed and the final "
+                "Reporter deliverable was created."
+            ),
+            worker_owner_token,
+        )
+    except Exception:
+        pass
 
 
 def _run_worker(
