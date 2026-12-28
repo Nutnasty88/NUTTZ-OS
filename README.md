@@ -32,6 +32,33 @@ NUTTZ-OS is a locally hosted software project developed by **Jason Schlagel (Nut
 
 Development status differs between branches. Do not assume a feature from the development branch is available on main.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    A[React dashboard] --> B[Local FastAPI interface]
+    B --> C[Structured records and SQLite state]
+    B --> D[Local AI integration]
+    C --> E[Status and evidence views]
+    E --> A
+```
+
+Conceptual architecture; exact capabilities vary by branch.
+
+## Getting started
+
+**[Read the detailed local development and verification walkthrough](GETTING_STARTED.md).** It covers the reviewed public snapshot, dependencies, the backend regression suite, frontend build, local preview, health verification, and troubleshooting.
+
+## Verified public CI evidence
+
+[GitHub Actions run #84](https://github.com/Nutnasty88/NUTTZ-OS/actions/runs/38364566741) completed successfully on October 13, 2026 for development commit [f4cc7a5](https://github.com/Nutnasty88/NUTTZ-OS/commit/f4cc7a5471c24e7ff1c7c937dc3756baa1382ca2). Its test job recorded **341 passed, 2 warnings in 6.31 seconds**.
+
+![Public CI run status: success](ci-status.jpg)
+
+![Public CI test result: 341 passed, 2 warnings](ci-regression.jpg)
+
+These are screenshots of actual public CI evidence, not of the running dashboard. A verified local dashboard capture is still needed.
+
 ## Evidence and limitations
 
 A prior December 2026 local test run recorded 478 passing backend tests; this is a recorded checkpoint, not a new CI result or a claim of complete security. See the [portfolio case study](https://github.com/Nutnasty88/jasonschlagel/blob/main/projects/NUTTZ-OS.md) for context.
@@ -46,4 +73,4 @@ The project is under active development. It has not undergone independent produc
 
 ## License
 
-See the repository's [LICENSE](LICENSE) file.
+The [LICENSE](LICENSE) file is currently an empty placeholder; no license terms are specified here.
