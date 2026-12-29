@@ -17,7 +17,7 @@ concurrency:
 jobs:
   pytest:
     name: Python 3.12
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
@@ -37,6 +37,39 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: Verify sandbox Python compatibility
+        run: |
+          python - <<'CHECK'
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          safe_path = (
+              "/usr/local/sbin:/usr/local/bin:"
+              "/usr/sbin:/usr/bin:/sbin:/bin"
+          )
+
+          executable = shutil.which("python3", path=safe_path)
+          assert executable, "Sandbox Python not found"
+
+          executable = Path(executable).resolve()
+          assert executable.is_relative_to(Path("/usr"))
+
+          expected = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+          actual = subprocess.check_output(
+              [str(executable), "-c",
+               "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+              text=True,
+          ).strip()
+
+          print("Backend Python:", expected)
+          print("Sandbox Python:", actual)
+
+          assert actual == expected, "Python version mismatch"
+          CHECK
 
       - name: Run backend regression tests
         env:
