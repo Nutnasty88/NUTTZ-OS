@@ -38,6 +38,7 @@ def recovery_db(tmp_path, monkeypatch):
             CREATE TABLE mission_worker_leases (
                 mission_id INTEGER PRIMARY KEY,
                 owner_token TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
         """)
@@ -182,10 +183,14 @@ def test_active_lease_rejects_recovery(recovery_db):
         conn.execute(
             """
             INSERT INTO mission_worker_leases
-                (mission_id, owner_token, expires_at)
-            VALUES (?, 'other-worker', ?)
+                (mission_id, owner_token, heartbeat_at, expires_at)
+            VALUES (?, 'other-worker', ?, ?)
             """,
-            (MISSION_ID, expiry),
+            (
+                MISSION_ID,
+                datetime.now(timezone.utc).isoformat(),
+                expiry,
+            ),
         )
         conn.commit()
     finally:
@@ -197,3 +202,98 @@ def test_active_lease_rejects_recovery(recovery_db):
         executor.reset_interrupted_task(MISSION_ID)
 
     assert snapshot(recovery_db) == before
+
+
+def _prepare_running_task(connect, lease_expiry=None):
+    now = datetime.now(timezone.utc).isoformat()
+    conn = connect()
+    try:
+        conn.execute(
+            "UPDATE missions SET status='Running' WHERE id=?",
+            (MISSION_ID,),
+        )
+        conn.execute(
+            """
+            UPDATE mission_tasks
+            SET status='Running', started_at=?,
+                execution_token='stale-execution-token'
+            WHERE mission_id=? AND position=2
+            """,
+            (now, MISSION_ID),
+        )
+        if lease_expiry is not None:
+            conn.execute(
+                """
+                INSERT INTO mission_worker_leases
+                    (mission_id, owner_token, heartbeat_at, expires_at)
+                VALUES (?, 'worker-token', ?, ?)
+                """,
+                (MISSION_ID, now, lease_expiry),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_startup_recovery_marks_expired_lease_interrupted(recovery_db):
+    expired = (
+        datetime.now(timezone.utc) - timedelta(hours=1)
+    ).isoformat()
+    _prepare_running_task(recovery_db, expired)
+
+    result = executor.recover_interrupted_tasks()
+
+    assert result["recovered_count"] == 1
+    assert result["protected_count"] == 0
+    mission, tasks = snapshot(recovery_db)
+    assert mission["status"] == "Interrupted"
+    assert tasks[1]["status"] == "Interrupted"
+    assert tasks[1]["execution_token"] is None
+
+
+def test_startup_recovery_protects_active_lease(recovery_db):
+    active = (
+        datetime.now(timezone.utc) + timedelta(hours=1)
+    ).isoformat()
+    _prepare_running_task(recovery_db, active)
+
+    result = executor.recover_interrupted_tasks()
+
+    assert result["recovered_count"] == 0
+    assert result["protected_count"] == 1
+    assert result["protected_tasks"][0]["protection_reason"] == (
+        "active_worker_lease"
+    )
+    mission, tasks = snapshot(recovery_db)
+    assert mission["status"] == "Running"
+    assert tasks[1]["status"] == "Running"
+    assert tasks[1]["execution_token"] == "stale-execution-token"
+
+
+def test_startup_recovery_marks_missing_lease_interrupted(recovery_db):
+    _prepare_running_task(recovery_db)
+
+    result = executor.recover_interrupted_tasks()
+
+    assert result["recovered_count"] == 1
+    assert result["protected_count"] == 0
+    mission, tasks = snapshot(recovery_db)
+    assert mission["status"] == "Interrupted"
+    assert tasks[1]["status"] == "Interrupted"
+    assert tasks[1]["execution_token"] is None
+
+
+def test_startup_recovery_protects_malformed_lease_expiry(recovery_db):
+    _prepare_running_task(recovery_db, "not-a-valid-timestamp")
+
+    result = executor.recover_interrupted_tasks()
+
+    assert result["recovered_count"] == 0
+    assert result["protected_count"] == 1
+    assert result["protected_tasks"][0]["protection_reason"] == (
+        "invalid_worker_lease_expiry"
+    )
+    mission, tasks = snapshot(recovery_db)
+    assert mission["status"] == "Running"
+    assert tasks[1]["status"] == "Running"
+    assert tasks[1]["execution_token"] == "stale-execution-token"

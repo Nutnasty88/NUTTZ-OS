@@ -4,8 +4,11 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Final
 
@@ -23,6 +26,15 @@ SAFE_PATH: Final = (
 PYTHON_EXECUTABLE: Final = "python3"
 
 EXECUTION_TIMEOUT_SECONDS: Final = 15
+PROCESS_TERMINATION_GRACE_SECONDS: Final = 1
+HTTP_RUNNER_TIMEOUT_SECONDS: Final = 60
+
+SYSTEMD_RUN: Final = "/usr/bin/systemd-run"
+SYSTEMD_CTL: Final = "/usr/bin/systemctl"
+SYSTEMD_TASKS_MAX: Final = 64
+SYSTEMD_RUNTIME_GRACE_SECONDS: Final = 15
+SYSTEMD_STOP_TIMEOUT_SECONDS: Final = 5
+CGROUP_ROOT: Final = Path("/sys/fs/cgroup")
 
 OUTPUT_LIMIT: Final = 6000
 
@@ -87,6 +99,449 @@ def _limit_output(
     return (
         text[:available] + marker,
         True,
+    )
+
+
+def _terminate_process_group(
+    process: subprocess.Popen,
+) -> None:
+    """
+    Terminate the complete isolated process group,
+    including stubborn child processes.
+    """
+    process_group_id = process.pid
+
+    try:
+        os.killpg(
+            process_group_id,
+            signal.SIGTERM,
+        )
+    except ProcessLookupError:
+        pass
+
+    try:
+        process.wait(
+            timeout=PROCESS_TERMINATION_GRACE_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+
+    # Kill remaining descendants even if the parent has exited.
+    try:
+        os.killpg(
+            process_group_id,
+            signal.SIGKILL,
+        )
+    except ProcessLookupError:
+        pass
+
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+
+def _reap_systemd_launcher(
+    process: subprocess.Popen,
+) -> None:
+    """Reap the local systemd-run client after its unit is stopped."""
+    try:
+        process.communicate(timeout=SYSTEMD_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired as error:
+            raise WorkspaceExecutionError(
+                "systemd-run launcher could not be reaped."
+            ) from error
+
+
+def _verify_systemd_cgroup_empty(
+    control_group: str,
+) -> None:
+    """
+    Verify that a stopped systemd service has no remaining
+    processes in its cgroup or any nested cgroup.
+
+    A removed cgroup is acceptable. An unreadable, malformed,
+    or populated cgroup is not.
+    """
+    if not isinstance(control_group, str):
+        raise WorkspaceExecutionError(
+            "Systemd returned an invalid cgroup path."
+        )
+
+    if not control_group:
+        raise WorkspaceExecutionError(
+            "Systemd returned an invalid cgroup path."
+        )
+
+    if (
+        not control_group.startswith("/")
+        or "\x00" in control_group
+    ):
+        raise WorkspaceExecutionError(
+            "Systemd returned an invalid cgroup path."
+        )
+
+    parts = control_group.strip("/").split("/")
+
+    if (
+        not parts
+        or any(part in {"", ".", ".."} for part in parts)
+    ):
+        raise WorkspaceExecutionError(
+            "Systemd returned an unsafe cgroup path."
+        )
+
+    root_path = CGROUP_ROOT.joinpath(*parts)
+    pending = [root_path]
+    remaining = []
+
+    while pending:
+        current = pending.pop()
+
+        try:
+            if current.is_symlink():
+                raise WorkspaceExecutionError(
+                    "Systemd cgroup hierarchy contains a symlink."
+                )
+
+            entries = list(current.iterdir())
+        except FileNotFoundError:
+            if not current.exists():
+                continue
+
+            raise WorkspaceExecutionError(
+                "Could not inspect systemd cgroup hierarchy."
+            )
+        except OSError as error:
+            raise WorkspaceExecutionError(
+                f"Could not inspect systemd cgroup hierarchy: {error}"
+            ) from error
+
+        procs_file = current / "cgroup.procs"
+
+        try:
+            if procs_file.is_symlink():
+                raise WorkspaceExecutionError(
+                    "Systemd cgroup process file is a symlink."
+                )
+
+            contents = procs_file.read_text(encoding="ascii")
+        except FileNotFoundError as error:
+            if not current.exists():
+                continue
+
+            raise WorkspaceExecutionError(
+                "Could not verify systemd cgroup process membership."
+            ) from error
+        except OSError as error:
+            raise WorkspaceExecutionError(
+                f"Could not read systemd cgroup processes: {error}"
+            ) from error
+
+        for line in contents.splitlines():
+            value = line.strip()
+
+            if not value:
+                continue
+
+            if not value.isdecimal() or int(value) < 1:
+                raise WorkspaceExecutionError(
+                    "Systemd cgroup contains invalid process information."
+                )
+
+            remaining.append(f"{current}: {value}")
+
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    raise WorkspaceExecutionError(
+                        "Systemd cgroup hierarchy contains a symlink."
+                    )
+
+                if entry.is_dir():
+                    pending.append(entry)
+
+            except OSError as error:
+                raise WorkspaceExecutionError(
+                    f"Could not inspect systemd cgroup hierarchy: {error}"
+                ) from error
+
+    if remaining:
+        raise WorkspaceExecutionError(
+            "Systemd cgroup hierarchy still contains processes: "
+            + ", ".join(remaining)
+        )
+
+def _stop_and_verify_systemd_unit(
+    unit: str,
+    launcher: subprocess.Popen,
+) -> None:
+    """
+    Stop the transient service, reap its client, verify its
+    inactive state, and verify that its cgroup is empty.
+    """
+    control_group = ""
+    cgroup_query_error = None
+    stop_error = None
+
+    # Capture the cgroup BEFORE stopping the unit because systemd
+    # may remove the cgroup immediately after successful cleanup.
+    try:
+        cgroup_status = subprocess.run(
+            [
+                SYSTEMD_CTL,
+                "--user",
+                "show",
+                unit,
+                "-p",
+                "ControlGroup",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMD_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        if cgroup_status.returncode != 0:
+            cgroup_query_error = (
+                cgroup_status.stderr.strip()
+                or "systemctl could not retrieve ControlGroup."
+            )
+        else:
+            found_control_group = False
+
+            for line in cgroup_status.stdout.splitlines():
+                if line.startswith("ControlGroup="):
+                    control_group = line.partition("=")[2].strip()
+                    found_control_group = True
+                    break
+
+            if not found_control_group:
+                cgroup_query_error = (
+                    "systemctl returned no ControlGroup property."
+                )
+            # An empty ControlGroup is valid when systemd has already
+            # removed the transient service's cgroup. The service state
+            # below must still confirm that the unit is stopped.
+
+    except (OSError, subprocess.TimeoutExpired) as error:
+        cgroup_query_error = str(error)
+
+    # Always attempt service termination, even if the initial
+    # cgroup query failed.
+    try:
+        stopped = subprocess.run(
+            [SYSTEMD_CTL, "--user", "stop", unit],
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMD_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        if stopped.returncode != 0:
+            stop_error = (
+                stopped.stderr.strip()
+                or f"systemctl stop exited {stopped.returncode}"
+            )
+
+    except (OSError, subprocess.TimeoutExpired) as error:
+        stop_error = str(error)
+
+    _reap_systemd_launcher(launcher)
+
+    try:
+        status = subprocess.run(
+            [
+                SYSTEMD_CTL,
+                "--user",
+                "show",
+                unit,
+                "-p",
+                "ActiveState",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMD_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkspaceExecutionError(
+            f"Could not verify systemd service cleanup: {error}"
+        ) from error
+
+    if status.returncode != 0:
+        raise WorkspaceExecutionError(
+            "Could not verify systemd service cleanup: "
+            + (status.stderr.strip() or "systemctl show failed.")
+        )
+
+    state = ""
+
+    for line in status.stdout.splitlines():
+        if line.startswith("ActiveState="):
+            state = line.partition("=")[2].strip()
+            break
+
+    if state not in {"inactive", "failed"}:
+        raise WorkspaceExecutionError(
+            "Systemd service remains active after cleanup "
+            f"(ActiveState={state or 'unknown'})."
+        )
+
+    if cgroup_query_error:
+        raise WorkspaceExecutionError(
+            "Could not verify systemd cgroup cleanup: "
+            + cgroup_query_error
+        )
+
+    if control_group:
+        _verify_systemd_cgroup_empty(control_group)
+
+    if stop_error and not (
+        "not loaded" in stop_error.lower()
+        and state == "inactive"
+    ):
+        raise WorkspaceExecutionError(
+            "systemd could not confirm service stop: " + stop_error
+        )
+
+    try:
+        reset = subprocess.run(
+            [SYSTEMD_CTL, "--user", "reset-failed", unit],
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMD_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkspaceExecutionError(
+            f"Could not clear systemd service failure state: {error}"
+        ) from error
+
+    if reset.returncode != 0:
+        reset_error = reset.stderr.strip() or "systemctl reset-failed failed."
+        if not (
+            "not loaded" in reset_error.lower()
+            and state == "inactive"
+        ):
+            raise WorkspaceExecutionError(
+                "Could not clear systemd service failure state: "
+                + reset_error
+            )
+
+
+def _run_systemd_service(
+    command: list[str],
+    *,
+    timeout: int,
+    stdin: int,
+    stdout: Any,
+    stderr: Any,
+    input_data: bytes | None = None,
+    working_directory: str | None = None,
+) -> subprocess.CompletedProcess:
+    """
+    Run an existing sandbox command inside a bounded transient
+    user service. Bubblewrap remains the inner sandbox.
+
+    The systemd service, not the systemd-run client process group,
+    owns the workload's process lifecycle.
+    """
+    if not Path(SYSTEMD_RUN).is_file() or not Path(SYSTEMD_CTL).is_file():
+        raise WorkspaceExecutionError(
+            "Workspace execution denied: systemd-run and systemctl "
+            "are required for process containment."
+        )
+
+    unit = f"nuttz-workspace-{uuid.uuid4().hex}.service"
+    runtime_limit = timeout + SYSTEMD_RUNTIME_GRACE_SECONDS
+
+    service_command = [
+        SYSTEMD_RUN,
+        "--user",
+        f"--unit={unit}",
+        f"--property=TasksMax={SYSTEMD_TASKS_MAX}",
+        "--property=Delegate=no",
+        "--property=KillMode=control-group",
+        "--property=TimeoutStopSec=2s",
+        "--property=SendSIGKILL=yes",
+        f"--property=RuntimeMaxSec={runtime_limit}s",
+        *(
+            [f"--property=WorkingDirectory={working_directory}"]
+            if working_directory is not None
+            else []
+        ),
+        "--wait",
+        "--pipe",
+        "--quiet",
+        "--",
+        *command,
+    ]
+
+    try:
+        launcher = subprocess.Popen(
+            service_command,
+            shell=False,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        # No service was launched if Popen itself failed.
+        raise
+
+    try:
+        launcher.communicate(
+            input=input_data,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        try:
+            _stop_and_verify_systemd_unit(unit, launcher)
+        except BaseException as cleanup_error:
+            raise WorkspaceExecutionError(
+                "Systemd service timed out and cleanup verification "
+                f"also failed: {cleanup_error}"
+            ) from error
+        raise subprocess.TimeoutExpired(
+            service_command,
+            timeout,
+        ) from error
+    except BaseException as error:
+        try:
+            _stop_and_verify_systemd_unit(unit, launcher)
+        except BaseException as cleanup_error:
+            raise WorkspaceExecutionError(
+                f"Systemd launch failed: {error}. Cleanup verification "
+                f"also failed: {cleanup_error}"
+            ) from error
+        raise
+
+    # --wait should return only after the transient service exits.
+    # Explicitly stop and verify anyway, so cleanup is not inferred
+    # from the launcher process's exit status.
+    try:
+        _stop_and_verify_systemd_unit(unit, launcher)
+    except BaseException as cleanup_error:
+        if launcher.returncode != 0:
+            raise WorkspaceExecutionError(
+                f"systemd-run exited with status {launcher.returncode}; "
+                "cleanup verification also failed: "
+                f"{cleanup_error}"
+            ) from cleanup_error
+        raise
+
+    return subprocess.CompletedProcess(
+        args=service_command,
+        returncode=launcher.returncode,
     )
 
 
@@ -304,14 +759,81 @@ def execute_python_artifact(
         ),
     }
 
+    sandbox_root = (
+        WORKSPACE_ROOT / workspace_name
+    ).resolve()
+
+    try:
+        sandbox_target_relative = target.relative_to(
+            sandbox_root
+        )
+    except ValueError as error:
+        raise WorkspaceExecutionError(
+            "Artifact path is outside its Builder workspace."
+        ) from error
+
+    sandbox_target = (
+        Path("/workspace") / sandbox_target_relative
+    )
+    sandbox_import_root = sandbox_target.parent
+
+    bwrap = shutil.which("bwrap", path=SAFE_PATH)
+    prlimit = shutil.which("prlimit", path=SAFE_PATH)
+
+    if bwrap is None or prlimit is None:
+        raise WorkspaceExecutionError(
+            "Sandbox execution denied: Bubblewrap and prlimit "
+            "are both required."
+        )
+
+    resolved_python = Path(python_executable).resolve()
+
+    if not resolved_python.is_relative_to(Path("/usr")):
+        raise WorkspaceExecutionError(
+            "Sandbox execution denied: Python interpreter "
+            "must be located under /usr."
+        )
+
+    python_executable = str(resolved_python)
+
     command = [
+        bwrap,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--dir", "/workspace",
+        "--bind", str(sandbox_root), "/workspace",
+        "--chdir", str(sandbox_import_root),
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "LC_ALL", "C.UTF-8",
+        "--setenv", "PYTHONIOENCODING", "utf-8",
+        "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        "--setenv", "PYTHONNOUSERSITE", "1",
+        "--setenv", "PYTHONUNBUFFERED", "1",
+        "--",
+        "/usr/bin/prlimit",
+        "--cpu=15:16",
+        "--as=1073741824",
+        "--fsize=10485760",
+        "--nofile=64",
+        "--core=0",
+        "--",
         python_executable,
         "-I",
         "-B",
         "-c",
         PYTHON_WORKSPACE_BOOTSTRAP,
-        str(target),
-        str(target.parent),
+        str(sandbox_target),
+        str(sandbox_import_root),
         *safe_arguments,
     ]
 
@@ -355,36 +877,40 @@ def execute_python_artifact(
 
     started = time.monotonic()
 
+    stdout_file = tempfile.TemporaryFile()
+    stderr_file = tempfile.TemporaryFile()
+
     try:
-        completed = subprocess.run(
+        completed = _run_systemd_service(
             command,
-            shell=False,
-            cwd=str(workspace),
-            env=environment,
+            timeout=EXECUTION_TIMEOUT_SECONDS,
             stdin=(
                 subprocess.DEVNULL
                 if stdin_text is None
+                else subprocess.PIPE
+            ),
+            stdout=stdout_file,
+            stderr=stderr_file,
+            input_data=(
+                stdin_bytes
+                if stdin_text is not None
                 else None
             ),
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=EXECUTION_TIMEOUT_SECONDS,
-            check=False,
-            close_fds=True,
-            start_new_session=True,
         )
 
         duration_ms = int(
             (time.monotonic() - started) * 1000
         )
 
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+
         stdout, stdout_truncated = _limit_output(
-            completed.stdout,
+            stdout_file.read(OUTPUT_LIMIT + 1),
         )
 
         stderr, stderr_truncated = _limit_output(
-            completed.stderr,
+            stderr_file.read(OUTPUT_LIMIT + 1),
         )
 
         verified = (
@@ -424,12 +950,15 @@ def execute_python_artifact(
             (time.monotonic() - started) * 1000
         )
 
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+
         stdout, stdout_truncated = _limit_output(
-            error.stdout,
+            stdout_file.read(OUTPUT_LIMIT + 1),
         )
 
         stderr, stderr_truncated = _limit_output(
-            error.stderr,
+            stderr_file.read(OUTPUT_LIMIT + 1),
         )
 
         return {
@@ -483,6 +1012,10 @@ def execute_python_artifact(
             "truncated": False,
             "error": str(error),
         }
+
+    finally:
+        stdout_file.close()
+        stderr_file.close()
 
 
 
@@ -720,7 +1253,8 @@ def _validate_http_service_checks(
         )
 
         if (
-            not isinstance(expected_status, int)
+            isinstance(expected_status, bool)
+            or not isinstance(expected_status, int)
             or not 100 <= expected_status <= 599
         ):
             raise WorkspaceExecutionError(
@@ -769,6 +1303,7 @@ def _validate_http_service_checks(
     return validated
 
 
+
 def execute_loopback_http_service_checks(
     mission_id: int,
     relative_path: str,
@@ -777,29 +1312,15 @@ def execute_loopback_http_service_checks(
     expected_sha256: str | None = None,
     expected_size_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """
-    Execute bounded HTTP checks against a Python web service.
-
-    This is a low-level Workspace Executor primitive. It is deliberately
-    not routed from mission tasks yet. The service is always bound to
-    loopback, uses an ephemeral port, accepts no shell command, and is
-    terminated deterministically.
-    """
+    """Verify a Python ASGI service inside a private Bubblewrap sandbox."""
     import json
     import sys
 
-    import requests
-
     workspace_name, target, artifact = (
-        _resolve_python_artifact(
-            mission_id,
-            relative_path,
-        )
+        _resolve_python_artifact(mission_id, relative_path)
     )
 
-    validated_checks = (
-        _validate_http_service_checks(checks)
-    )
+    validated_checks = _validate_http_service_checks(checks)
 
     if expected_sha256 is not None:
         if (
@@ -809,7 +1330,6 @@ def execute_loopback_http_service_checks(
             raise WorkspaceExecutionError(
                 "HTTP service expected SHA256 is invalid."
             )
-
         if artifact["sha256"] != expected_sha256:
             raise WorkspaceExecutionError(
                 "HTTP service launch denied: entrypoint SHA256 "
@@ -824,235 +1344,188 @@ def execute_loopback_http_service_checks(
             raise WorkspaceExecutionError(
                 "HTTP service expected size is invalid."
             )
-
         if artifact["size_bytes"] != expected_size_bytes:
             raise WorkspaceExecutionError(
                 "HTTP service launch denied: entrypoint size "
                 "does not match verified Builder evidence."
             )
 
-    module_name = target.stem
+    sandbox_root = (
+        WORKSPACE_ROOT / workspace_name
+    ).resolve()
 
     if (
-        not module_name.isidentifier()
-        or target.parent != (
-            WORKSPACE_ROOT / workspace_name
-        ).resolve()
+        not target.stem.isidentifier()
+        or target.parent != sandbox_root
     ):
         raise WorkspaceExecutionError(
             "HTTP service entrypoint must be a top-level "
             "Python module."
         )
 
-    interpreter = sys.executable
+    python_executable = shutil.which(
+        PYTHON_EXECUTABLE,
+        path=SAFE_PATH,
+    )
+    bwrap = shutil.which("bwrap", path=SAFE_PATH)
+    prlimit = shutil.which("prlimit", path=SAFE_PATH)
 
-    if (
-        not isinstance(interpreter, str)
-        or not interpreter
-        or not Path(interpreter).exists()
-    ):
+    if python_executable is None or bwrap is None or prlimit is None:
         raise WorkspaceExecutionError(
-            "Trusted Python interpreter is unavailable."
+            "HTTP sandbox execution denied: Python, Bubblewrap, "
+            "and prlimit are required."
         )
 
-    environment = {
-        "PATH": SAFE_PATH,
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONUNBUFFERED": "1",
-    }
-
-    process = None
-    port = None
-    steps = []
-    restart_count = 0
-    service_stdout = ""
-    service_stderr = ""
-
-    def start_service():
-        nonlocal process, port
-
-        port = _allocate_loopback_port()
-
-        command = [
-            interpreter,
-            "-I",
-            "-B",
-            "-c",
-            HTTP_SERVICE_BOOTSTRAP,
-            str(target.parent),
-            module_name,
-            str(port),
-        ]
-
-        process = subprocess.Popen(
-            command,
-            shell=False,
-            cwd=str(target.parent),
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            close_fds=True,
-            start_new_session=True,
+    resolved_python = Path(python_executable).resolve()
+    if not resolved_python.is_relative_to(Path("/usr")):
+        raise WorkspaceExecutionError(
+            "HTTP sandbox execution denied: Python must be located under /usr."
         )
 
-        _wait_for_loopback_service(
-            process,
-            port,
+    site_packages = (
+        Path(sys.prefix).resolve()
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    runner_path = Path(__file__).with_name(
+        "http_sandbox_runner.py"
+    ).resolve()
+
+    if not site_packages.is_dir():
+        raise WorkspaceExecutionError(
+            "HTTP sandbox execution denied: backend site-packages "
+            "directory is unavailable."
+        )
+    if not runner_path.is_file():
+        raise WorkspaceExecutionError(
+            "HTTP sandbox execution denied: trusted HTTP runner "
+            "is unavailable."
+        )
+
+    payload = json.dumps(
+        validated_checks,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    if len(payload) > 65536:
+        raise WorkspaceExecutionError(
+            "HTTP service checks exceed the 64 KB input limit."
+        )
+
+    command = [
+        bwrap,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--dir", "/opt",
+        "--dir", "/opt/nuttz",
+        "--ro-bind", str(site_packages), "/opt/nuttz/site-packages",
+        "--ro-bind", str(runner_path), "/opt/nuttz/http_sandbox_runner.py",
+        "--dir", "/workspace",
+        "--bind", str(sandbox_root), "/workspace",
+        "--chdir", "/workspace",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "LC_ALL", "C.UTF-8",
+        "--setenv", "PYTHONIOENCODING", "utf-8",
+        "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        "--",
+        prlimit,
+        "--cpu=15:16",
+        "--as=1073741824",
+        "--fsize=10485760",
+        "--nofile=64",
+        "--core=0",
+        "--",
+        str(resolved_python),
+        "-I",
+        "-B",
+        "/opt/nuttz/http_sandbox_runner.py",
+        target.stem,
+    ]
+
+    started = time.monotonic()
+
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        try:
+            completed = _run_systemd_service(
+                command,
+                timeout=HTTP_RUNNER_TIMEOUT_SECONDS,
+                stdin=subprocess.PIPE,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                input_data=payload,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise WorkspaceExecutionError(
+                "HTTP sandbox runner exceeded its "
+                f"{HTTP_RUNNER_TIMEOUT_SECONDS}-second "
+                "wall timeout. Systemd service stopped."
+            ) from error
+        except (OSError, WorkspaceExecutionError) as error:
+            raise WorkspaceExecutionError(
+                f"HTTP sandbox could not start or be contained: {error}"
+            ) from error
+
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        raw_output = stdout_file.read(262144)
+        runner_stderr, _ = _limit_output(
+            stderr_file.read(OUTPUT_LIMIT + 1)
         )
 
     try:
-        start_service()
-
-        for index, check in enumerate(
-            validated_checks,
-            start=1,
-        ):
-            if check["restart_before"]:
-                stdout, stderr = (
-                    _stop_http_service(process)
-                )
-
-                service_stdout += stdout
-                service_stderr += stderr
-                restart_count += 1
-
-                start_service()
-
-            url = (
-                f"http://127.0.0.1:{port}"
-                f"{check['path']}"
-            )
-
-            try:
-                response = requests.request(
-                    method=check["method"],
-                    url=url,
-                    json=check["json_body"],
-                    timeout=(
-                        SERVICE_REQUEST_TIMEOUT_SECONDS
-                    ),
-                )
-            except requests.RequestException as error:
-                steps.append(
-                    {
-                        "index": index,
-                        "method": check["method"],
-                        "path": check["path"],
-                        "verified": False,
-                        "error": str(error),
-                    }
-                )
-                break
-
-            response_text, truncated = _limit_output(
-                response.text
-            )
-
-            try:
-                response_json = response.json()
-                json_error = None
-            except ValueError as error:
-                response_json = None
-                json_error = str(error)
-
-            status_verified = (
-                response.status_code
-                == check["expected_status"]
-            )
-
-            if check["has_expected_json"]:
-                json_verified = (
-                    response_json
-                    == check["expected_json"]
-                )
-            else:
-                json_verified = True
-
-            verified = (
-                status_verified
-                and json_verified
-            )
-
-            steps.append(
-                {
-                    "index": index,
-                    "method": check["method"],
-                    "path": check["path"],
-                    "status_code": response.status_code,
-                    "expected_status": (
-                        check["expected_status"]
-                    ),
-                    "response_text": response_text,
-                    "response_json": response_json,
-                    "json_error": json_error,
-                    "expected_json": (
-                        check["expected_json"]
-                        if check["has_expected_json"]
-                        else None
-                    ),
-                    "restart_before": (
-                        check["restart_before"]
-                    ),
-                    "truncated": truncated,
-                    "verified": verified,
-                }
-            )
-
-            if not verified:
-                break
-
-    finally:
-        if process is not None:
-            stdout, stderr = (
-                _stop_http_service(process)
-            )
-            service_stdout += stdout
-            service_stderr += stderr
-
-    verified = (
-        len(steps) == len(validated_checks)
-        and all(
-            step.get("verified") is True
-            for step in steps
+        result = json.loads(
+            raw_output.decode("utf-8", errors="replace")
         )
-    )
+    except (ValueError, UnicodeError) as error:
+        raise WorkspaceExecutionError(
+            "HTTP sandbox runner returned invalid evidence. "
+            + runner_stderr
+        ) from error
 
-    return {
+    if not isinstance(result, dict):
+        raise WorkspaceExecutionError(
+            "HTTP sandbox runner returned an invalid evidence object."
+        )
+
+    if result.get("runner_error"):
+        raise WorkspaceExecutionError(
+            "HTTP sandbox runner failed: "
+            + str(result["runner_error"])
+        )
+
+    if completed.returncode != 0:
+        raise WorkspaceExecutionError(
+            "HTTP sandbox runner exited unexpectedly. "
+            + runner_stderr
+        )
+
+    result.update({
         "type": "builder_workspace_http_service",
-        "verified": verified,
         "mission_id": mission_id,
         "workspace": workspace_name,
         "artifact": artifact["path"],
         "artifact_sha256": artifact["sha256"],
-        "artifact_size_bytes": artifact[
-            "size_bytes"
-        ],
-        "interpreter": interpreter,
+        "artifact_size_bytes": artifact["size_bytes"],
+        "interpreter": str(resolved_python),
         "host": "127.0.0.1",
         "ephemeral_port": True,
-        "requested_check_count": len(
-            validated_checks
-        ),
-        "check_count": len(steps),
-        "restart_count": restart_count,
-        "steps": steps,
-        "service_stdout": _limit_output(
-            service_stdout
-        )[0],
-        "service_stderr": _limit_output(
-            service_stderr
-        )[0],
-        "service_stopped": (
-            process is None
-            or process.poll() is not None
-        ),
-    }
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "timeout_seconds": 60,
+    })
+
+    return result
 
 def verify_project_manifest(
     mission_id: int,

@@ -334,3 +334,47 @@ def test_execute_next_task_rejects_unapproved_plan(
         match="explicit approval",
     ):
         executor.execute_next_task(mission_id)
+
+
+def test_direct_worker_rejects_unapproved_plan_and_releases_lease(
+    tmp_path,
+    monkeypatch,
+):
+    from services import autonomous_worker
+
+    mission_id, _ = _setup_database(
+        tmp_path,
+        monkeypatch,
+    )
+
+    executed = []
+    released = []
+    owner_token = "unapproved-direct-worker-test"
+
+    monkeypatch.setattr(
+        autonomous_worker,
+        "execute_next_task",
+        lambda *args, **kwargs: executed.append(args),
+    )
+    monkeypatch.setattr(
+        autonomous_worker,
+        "release_worker_lease",
+        lambda mission_id, token: (
+            released.append((mission_id, token)) or True
+        ),
+    )
+
+    autonomous_worker._stop_event.clear()
+
+    autonomous_worker._run_worker(
+        mission_id,
+        0,
+        owner_token,
+    )
+
+    assert executed == []
+    assert released == [(mission_id, owner_token)]
+
+    worker = autonomous_worker.get_worker_status()
+    assert worker["status"] == "Error"
+    assert "explicit approval" in worker["last_error"].lower()

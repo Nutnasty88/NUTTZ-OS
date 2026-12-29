@@ -410,7 +410,64 @@ def parse_plan_tasks(plan: str) -> list[dict[str, Any]]:
     return tasks
 
 
-def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
+
+def validate_plan_tasks(plan: str) -> list[dict[str, Any]]:
+    """Validate new Planner output without changing legacy parser behavior."""
+    if not isinstance(plan, str) or not plan.strip():
+        raise ValueError("Planner returned an empty plan.")
+
+    executable_plan = plan.strip()
+
+    success_match = re.search(
+        r"^[ \t]*Success-check:[ \t]*(?:\r?\n|$)",
+        executable_plan,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+
+    if success_match is not None:
+        executable_plan = executable_plan[:success_match.start()].rstrip()
+
+    headings = list(
+        re.finditer(
+            r"^[ \t]*(\d+)\.[ \t]*(\S.*)$",
+            executable_plan,
+            flags=re.MULTILINE,
+        )
+    )
+
+    if not headings:
+        raise ValueError(
+            "Planner plan must contain numbered executable tasks."
+        )
+
+    positions = [int(match.group(1)) for match in headings]
+
+    if positions != list(range(1, len(positions) + 1)):
+        raise ValueError(
+            "Planner task numbers must be unique, contiguous, and start at 1."
+        )
+
+    tasks = parse_plan_tasks(plan)
+
+    if len(tasks) != len(headings):
+        raise ValueError(
+            "Planner task structure could not be parsed consistently."
+        )
+
+    for index, task in enumerate(tasks, start=1):
+        if task["position"] != index or not str(task["title"]).strip():
+            raise ValueError(
+                f"Planner task {index} has an invalid position or title."
+            )
+
+    return tasks
+
+
+def sync_tasks(
+    mission_id: int,
+    plan: str,
+    preparation_owner_token: str | None = None,
+) -> list[dict[str, Any]]:
     ensure_task_table()
     ensure_mission_approval_columns()
 
@@ -419,9 +476,39 @@ def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
     if not tasks:
         raise ValueError("The mission plan contained no executable tasks.")
 
+    # Local import avoids a circular dependency:
+    # autonomous_worker imports services.executor.
+    from services.autonomous_worker import ensure_worker_lease_table
+
+    ensure_worker_lease_table()
+
+    if preparation_owner_token is not None:
+        from services.preparation_lease import ensure_preparation_lease_table
+
+        ensure_preparation_lease_table()
+
     conn = get_connection()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        if preparation_owner_token is not None:
+            from services.preparation_lease import assert_preparation_lease
+
+            assert_preparation_lease(
+                conn,
+                mission_id,
+                preparation_owner_token,
+            )
+
+        # Manual synchronization is allowed only when no active worker
+        # lease owns this mission.
+        _assert_terminal_worker_ownership(
+            conn,
+            mission_id,
+            worker_owner_token=None,
+        )
+
         mission = conn.execute(
             """
             SELECT id, status
@@ -527,6 +614,11 @@ def sync_tasks(mission_id: int, plan: str) -> list[dict[str, Any]]:
         )
 
         conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
     finally:
         conn.close()
 
@@ -4697,12 +4789,6 @@ def _evidence_requirement(task: Any) -> tuple[str, bool]:
         ):
             return reason, False
 
-    if safe_tool_names:
-        return (
-            "The task requests an allowlisted local diagnostic.",
-            True,
-        )
-
     return "", False
 
 
@@ -4711,6 +4797,7 @@ def _safe_tool_evidence_verified(
 ) -> bool:
     return bool(results) and all(
         result.get("status") == "success"
+        and type(result.get("exit_code")) is int
         and result.get("exit_code") == 0
         for result in results
     )
@@ -5806,34 +5893,37 @@ def mark_mission_report_error(
     conn = get_connection()
 
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
 
-        _assert_terminal_worker_ownership(
-            conn,
-            mission_id,
-            worker_owner_token,
-        )
-
-        cursor = conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Report Error',
-                progress=100,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-
-        if cursor.rowcount != 1:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} Report Error transition failed."
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
             )
 
-        conn.commit()
+            cursor = conn.execute(
+                """
+                UPDATE missions
+                SET
+                    status='Report Error',
+                    progress=100,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (mission_id,),
+            )
 
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} Report Error transition failed."
+                )
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
 
@@ -5863,122 +5953,125 @@ def finalize_mission_completion(
     conn = get_connection()
 
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
 
-        _assert_terminal_worker_ownership(
-            conn,
-            mission_id,
-            worker_owner_token,
-        )
-
-        mission = conn.execute(
-            """
-            SELECT
-                id,
-                status,
-                progress
-            FROM missions
-            WHERE id=?
-            """,
-            (mission_id,),
-        ).fetchone()
-
-        if mission is None:
-            conn.rollback()
-            raise ValueError(
-                f"Mission {mission_id} was not found."
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
             )
 
-        if (
-            required_status is not None
-            and mission["status"] != required_status
-        ):
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} cannot be finalized from "
-                f"status {mission['status']!r}; expected "
-                f"{required_status!r}."
+            mission = conn.execute(
+                """
+                SELECT
+                    id,
+                    status,
+                    progress
+                FROM missions
+                WHERE id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            if mission is None:
+                conn.rollback()
+                raise ValueError(
+                    f"Mission {mission_id} was not found."
+                )
+
+            if (
+                required_status is not None
+                and mission["status"] != required_status
+            ):
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} cannot be finalized from "
+                    f"status {mission['status']!r}; expected "
+                    f"{required_status!r}."
+                )
+
+            counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_tasks,
+                    SUM(
+                        CASE
+                            WHEN status='Completed' THEN 1
+                            ELSE 0
+                        END
+                    ) AS completed_tasks
+                FROM mission_tasks
+                WHERE mission_id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            total_tasks = int(counts["total_tasks"] or 0)
+            completed_tasks = int(
+                counts["completed_tasks"] or 0
             )
 
-        counts = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_tasks,
-                SUM(
-                    CASE
-                        WHEN status='Completed' THEN 1
-                        ELSE 0
-                    END
-                ) AS completed_tasks
-            FROM mission_tasks
-            WHERE mission_id=?
-            """,
-            (mission_id,),
-        ).fetchone()
+            if total_tasks == 0:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} cannot be completed because "
+                    "it has no execution tasks."
+                )
 
-        total_tasks = int(counts["total_tasks"] or 0)
-        completed_tasks = int(
-            counts["completed_tasks"] or 0
-        )
+            if completed_tasks != total_tasks:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion was rejected "
+                    "because its current task set is no longer fully "
+                    f"completed ({completed_tasks}/{total_tasks})."
+                )
 
-        if total_tasks == 0:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} cannot be completed because "
-                "it has no execution tasks."
+            deliverable = conn.execute(
+                """
+                SELECT
+                    status,
+                    content
+                FROM mission_deliverables
+                WHERE mission_id=?
+                """,
+                (mission_id,),
+            ).fetchone()
+
+            if (
+                deliverable is None
+                or deliverable["status"] != "Ready"
+                or not str(deliverable["content"] or "").strip()
+            ):
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion was rejected "
+                    "because a Ready, non-empty final deliverable "
+                    "is required."
+                )
+
+            cursor = conn.execute(
+                """
+                UPDATE missions
+                SET
+                    status='Completed',
+                    progress=100,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (mission_id,),
             )
 
-        if completed_tasks != total_tasks:
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise RuntimeError(
+                    f"Mission {mission_id} completion transition failed."
+                )
+
+            conn.commit()
+        except Exception:
             conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion was rejected "
-                "because its current task set is no longer fully "
-                f"completed ({completed_tasks}/{total_tasks})."
-            )
-
-        deliverable = conn.execute(
-            """
-            SELECT
-                status,
-                content
-            FROM mission_deliverables
-            WHERE mission_id=?
-            """,
-            (mission_id,),
-        ).fetchone()
-
-        if (
-            deliverable is None
-            or deliverable["status"] != "Ready"
-            or not str(deliverable["content"] or "").strip()
-        ):
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion was rejected "
-                "because a Ready, non-empty final deliverable "
-                "is required."
-            )
-
-        cursor = conn.execute(
-            """
-            UPDATE missions
-            SET
-                status='Completed',
-                progress=100,
-                updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (mission_id,),
-        )
-
-        if cursor.rowcount != 1:
-            conn.rollback()
-            raise RuntimeError(
-                f"Mission {mission_id} completion transition failed."
-            )
-
-        conn.commit()
-
+            raise
     finally:
         conn.close()
 
@@ -7127,10 +7220,22 @@ def replan_pending_tasks(
             "contiguous and start at 1."
         )
 
+    # Ensure the lease table exists before opening the replan transaction.
+    from services.autonomous_worker import ensure_worker_lease_table
+
+    ensure_worker_lease_table()
+
     conn = get_connection()
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        # Serialize this check with worker lease acquisition.
+        _assert_terminal_worker_ownership(
+            conn,
+            mission_id,
+            worker_owner_token=None,
+        )
 
         mission = conn.execute(
             """

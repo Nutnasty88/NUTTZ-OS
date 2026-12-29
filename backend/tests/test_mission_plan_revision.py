@@ -19,8 +19,31 @@ def _configure_router(
     worker=None,
     lease=None,
     repair_history=None,
+    planner_error=None,
 ):
     calls = []
+
+    owner_token = "revision-preparation-token"
+
+    class FakeHeartbeat:
+        def __init__(self, mission_id, token):
+            calls.append(("heartbeat_init", mission_id, token))
+
+        def start(self):
+            calls.append(("heartbeat_start",))
+
+        def raise_if_lost(self):
+            calls.append(("heartbeat_check",))
+
+        def stop(self):
+            calls.append(("heartbeat_stop",))
+
+    def acquire(mission_id):
+        calls.append(("acquire", mission_id))
+        return {"owner_token": owner_token}
+
+    def release(mission_id, token):
+        calls.append(("release", mission_id, token))
 
     monkeypatch.setattr(
         missions,
@@ -59,22 +82,41 @@ def _configure_router(
         calls.append(("invalidate", mission_id))
         return {"approved": False}
 
-    def create(mission_id, revision_feedback=None):
+    def create(
+        mission_id,
+        revision_feedback=None,
+        preparation_owner_token=None,
+    ):
         calls.append(
             (
                 "create",
                 mission_id,
                 revision_feedback,
+                preparation_owner_token,
             )
         )
+        if planner_error is not None:
+            raise planner_error
+
         return {
             "mission_id": mission_id,
             "plan": "1. **Revised task**\nDo revised work",
             "status": "Ready",
         }
 
-    def synchronize(mission_id, plan):
-        calls.append(("sync", mission_id, plan))
+    def synchronize(
+        mission_id,
+        plan,
+        preparation_owner_token=None,
+    ):
+        calls.append(
+            (
+                "sync",
+                mission_id,
+                plan,
+                preparation_owner_token,
+            )
+        )
         return [
             {
                 "id": 2,
@@ -84,6 +126,21 @@ def _configure_router(
             }
         ]
 
+    monkeypatch.setattr(
+        missions,
+        "acquire_preparation_lease",
+        acquire,
+    )
+    monkeypatch.setattr(
+        missions,
+        "release_preparation_lease",
+        release,
+    )
+    monkeypatch.setattr(
+        missions,
+        "PreparationLeaseHeartbeat",
+        FakeHeartbeat,
+    )
     monkeypatch.setattr(
         missions,
         "invalidate_mission_plan_approval",
@@ -112,7 +169,7 @@ def _configure_router(
     return calls
 
 
-def test_revision_invalidates_before_replanning(
+def test_revision_uses_preparation_lease_and_invalidates_after_planning(
     monkeypatch,
 ):
     calls = _configure_router(monkeypatch)
@@ -128,13 +185,73 @@ def test_revision_invalidates_before_replanning(
     assert result["approval"]["approved"] is False
     assert "Fresh approval is required" in result["message"]
 
-    assert calls[0] == ("invalidate", 42)
-    assert calls[1] == (
+    acquire_index = calls.index(("acquire", 42))
+    planner_index = next(
+        index for index, call in enumerate(calls)
+        if call[0] == "create"
+    )
+    invalidate_index = calls.index(("invalidate", 42))
+    sync_index = next(
+        index for index, call in enumerate(calls)
+        if call[0] == "sync"
+    )
+    release_index = next(
+        index for index, call in enumerate(calls)
+        if call[0] == "release"
+    )
+
+    assert acquire_index < planner_index
+    assert planner_index < invalidate_index < sync_index
+    assert sync_index < release_index
+
+    planner_call = calls[planner_index]
+    sync_call = calls[sync_index]
+
+    assert planner_call == (
         "create",
         42,
         "Add a browser test",
+        "revision-preparation-token",
     )
-    assert calls[2][0] == "sync"
+    assert sync_call[3] == "revision-preparation-token"
+    assert calls[release_index] == (
+        "release",
+        42,
+        "revision-preparation-token",
+    )
+
+
+def test_revision_planner_failure_preserves_approval_and_releases_lease(
+    monkeypatch,
+):
+    calls = _configure_router(
+        monkeypatch,
+        planner_error=RuntimeError("Planner unavailable"),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        missions.revise_mission_plan(
+            42,
+            missions.MissionPlanRevision(
+                feedback="Add a browser test"
+            ),
+        )
+
+    assert caught.value.status_code == 409
+    assert "Planner unavailable" in caught.value.detail
+
+    assert ("invalidate", 42) not in calls
+    assert not any(call[0] == "sync" for call in calls)
+    assert (
+        "release",
+        42,
+        "revision-preparation-token",
+    ) in calls
+    assert calls[-1] == (
+        "release",
+        42,
+        "revision-preparation-token",
+    )
 
 
 def test_revision_rejects_empty_feedback(

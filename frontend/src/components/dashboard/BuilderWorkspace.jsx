@@ -253,16 +253,38 @@ export default function BuilderWorkspace({
 
 
   useEffect(() => {
-    loadWorkspace();
+    let cancelled = false;
+
+    queueMicrotask(() => {
+      if (!cancelled) {
+        loadWorkspace();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [loadWorkspace]);
 
 
   useEffect(() => {
-    if (selectedPath) {
-      loadFile(selectedPath);
-    } else {
-      setSelectedFile(null);
-    }
+    let cancelled = false;
+
+    queueMicrotask(() => {
+      if (cancelled) {
+        return;
+      }
+
+      if (selectedPath) {
+        loadFile(selectedPath);
+      } else {
+        setSelectedFile(null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedPath, loadFile]);
 
 

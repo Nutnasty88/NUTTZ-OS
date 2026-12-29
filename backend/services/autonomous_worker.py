@@ -12,12 +12,60 @@ from app.services.reporter import (
     get_deliverable,
 )
 from services.executor import (
+    _assert_terminal_worker_ownership,
     mark_mission_report_error,
     execute_next_task,
     finalize_mission_completion,
     get_tasks,
     require_mission_plan_approval,
 )
+
+
+def _log_worker_event(
+    mission_id: int,
+    event_type: str,
+    message: str,
+    worker_owner_token: str | None,
+) -> None:
+    """Write a worker event only while the supplied worker owns the mission."""
+    if worker_owner_token is None:
+        log_event(
+            mission_id,
+            "Autonomous Worker",
+            event_type,
+            message,
+        )
+        return
+
+    conn = get_connection()
+
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
+            )
+
+            conn.execute(
+                """
+                INSERT INTO mission_events (
+                    mission_id,
+                    agent,
+                    event_type,
+                    message
+                )
+                VALUES (?, 'Autonomous Worker', ?, ?)
+                """,
+                (mission_id, event_type, message),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
 
 WORKER_LEASE_SECONDS = 30
@@ -56,10 +104,50 @@ def _lease_timestamp(value: datetime) -> str:
     return value.isoformat(timespec="microseconds")
 
 
+def _return_mission_to_pending_if_owned(
+    mission_id: int,
+    owner_token: str,
+) -> bool:
+    """Return a safely stopped mission to Pending while its lease is owned."""
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            """
+            UPDATE missions
+            SET status='Pending', updated_at=?
+            WHERE id=?
+              AND status='Running'
+              AND EXISTS (
+                  SELECT 1 FROM mission_worker_leases
+                  WHERE mission_id=? AND owner_token=?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM mission_tasks
+                  WHERE mission_id=? AND status='Running'
+              )
+            """,
+            (_timestamp(), mission_id, mission_id, owner_token, mission_id),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def acquire_worker_lease(
     mission_id: int,
     lease_seconds: int = WORKER_LEASE_SECONDS,
 ) -> dict[str, Any]:
+    from services.preparation_lease import (
+        assert_no_active_preparation_lease,
+        ensure_preparation_lease_table,
+    )
+
+    ensure_preparation_lease_table()
     ensure_worker_lease_table()
 
     owner_token = uuid.uuid4().hex
@@ -70,6 +158,8 @@ def acquire_worker_lease(
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        assert_no_active_preparation_lease(conn, mission_id)
 
         existing = conn.execute(
             """
@@ -469,11 +559,11 @@ def _complete_mission(
 ) -> None:
     """Finalize a verified mission and generate its deliverable."""
 
-    log_event(
+    _log_worker_event(
         mission_id,
-        "Autonomous Worker",
         "reporting",
         "All verified tasks completed. Reporter is generating the final deliverable.",
+        worker_owner_token,
     )
 
     deliverable = get_deliverable(mission_id)
@@ -494,15 +584,18 @@ def _complete_mission(
                 worker_owner_token=worker_owner_token,
             )
 
-            log_event(
-                mission_id,
-                "Autonomous Worker",
-                "error",
-                (
-                    "All mission tasks completed, but final deliverable "
-                    f"generation failed: {error}"
-                ),
-            )
+            try:
+                _log_worker_event(
+                    mission_id,
+                    "error",
+                    (
+                        "All mission tasks completed, but final deliverable "
+                        f"generation failed: {error}"
+                    ),
+                    worker_owner_token,
+                )
+            except Exception:
+                pass
 
             raise RuntimeError(
                 "Mission tasks completed successfully, but Reporter "
@@ -519,15 +612,18 @@ def _complete_mission(
         worker_owner_token=worker_owner_token,
     )
 
-    log_event(
-        mission_id,
-        "Autonomous Worker",
-        "completed",
-        (
-            "All verified mission tasks completed and the final "
-            "Reporter deliverable was created."
-        ),
-    )
+    try:
+        _log_worker_event(
+            mission_id,
+            "completed",
+            (
+                "All verified mission tasks completed and the final "
+                "Reporter deliverable was created."
+            ),
+            worker_owner_token,
+        )
+    except Exception:
+        pass
 
 
 def _run_worker(
@@ -559,14 +655,20 @@ def _run_worker(
                 lease_lost.set()
                 return
 
-    heartbeat_thread = threading.Thread(
-        target=heartbeat_worker_lease,
-        name=f"nuttz-worker-lease-{mission_id}",
-        daemon=True,
-    )
-    heartbeat_thread.start()
+    heartbeat_thread = None
+    return_to_pending = False
 
     try:
+        # Enforce approval at the internal execution boundary.
+        require_mission_plan_approval(mission_id)
+
+        heartbeat_thread = threading.Thread(
+            target=heartbeat_worker_lease,
+            name=f"nuttz-worker-lease-{mission_id}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
+
         while not _stop_event.is_set():
             if lease_lost.is_set():
                 raise RuntimeError(
@@ -727,6 +829,7 @@ def _run_worker(
                         "Autonomous Worker paused after the current task."
                     ),
                 )
+                return_to_pending = True
                 return
 
     except Exception as error:
@@ -739,15 +842,74 @@ def _run_worker(
 
     finally:
         heartbeat_stop.set()
-        heartbeat_thread.join(timeout=2.0)
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=2.0)
+
+        with _state_lock:
+            if _worker_state["status"] == "Stopping":
+                _worker_state["status"] = "Paused"
+                _worker_state["last_message"] = (
+                    "Autonomous Worker is paused."
+                )
+                _worker_state["updated_at"] = _timestamp()
+                return_to_pending = True
+
+        cleanup_errors = []
+
+        if return_to_pending:
+            try:
+                returned_to_pending = _return_mission_to_pending_if_owned(
+                    mission_id,
+                    owner_token,
+                )
+                if not returned_to_pending:
+                    cleanup_errors.append(
+                        "Mission could not be returned to Pending; "
+                        "ownership or task-state checks failed."
+                    )
+            except Exception as error:
+                cleanup_errors.append(
+                    "Returning mission to Pending failed: "
+                    f"{type(error).__name__}: {error}"
+                )
 
         try:
-            release_worker_lease(
+            released = release_worker_lease(
                 mission_id,
                 owner_token,
             )
-        except Exception:
-            pass
+            if not released:
+                cleanup_errors.append(
+                    "Worker lease could not be released; "
+                    "lease ownership may have changed."
+                )
+        except Exception as error:
+            cleanup_errors.append(
+                "Releasing worker lease failed: "
+                f"{type(error).__name__}: {error}"
+            )
+
+        if cleanup_errors:
+            cleanup_detail = "Worker cleanup failed: " + "; ".join(
+                cleanup_errors
+            )
+
+            with _state_lock:
+                original_error = str(
+                    _worker_state.get("last_error") or ""
+                ).strip()
+
+                _worker_state["status"] = "Error"
+                _worker_state["current_task_id"] = None
+                _worker_state["last_error"] = (
+                    f"{original_error}; {cleanup_detail}"
+                    if original_error
+                    else cleanup_detail
+                )
+                _worker_state["last_message"] = (
+                    "Autonomous Worker encountered a cleanup failure."
+                )
+                _worker_state["updated_at"] = _timestamp()
 
         with _state_lock:
             if _worker_state["status"] == "Stopping":

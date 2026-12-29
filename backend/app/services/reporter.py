@@ -11,6 +11,52 @@ from services.ollama_service import chat_with_ollama
 REPORTER_MODEL = "qwen3:8b"
 
 
+def _log_reporter_event(
+    mission_id: int,
+    event_type: str,
+    message: str,
+    worker_owner_token: str | None,
+) -> None:
+    """Write a Reporter event only while the supplied worker still owns the mission."""
+    if worker_owner_token is None:
+        log_event(
+            mission_id,
+            "Reporter",
+            event_type,
+            message,
+        )
+        return
+
+    conn = get_connection()
+
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _assert_terminal_worker_ownership(
+                conn,
+                mission_id,
+                worker_owner_token,
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_events (
+                    mission_id,
+                    agent,
+                    event_type,
+                    message
+                )
+                VALUES (?, 'Reporter', ?, ?)
+                """,
+                (mission_id, event_type, message),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+
 def ensure_deliverable_table() -> None:
     conn = get_connection()
 
@@ -1177,11 +1223,11 @@ def create_deliverable(
             "all mission tasks are completed."
         )
 
-    log_event(
+    _log_reporter_event(
         mission_id,
-        "Reporter",
         "started",
         "Reporter started final deliverable",
+        worker_owner_token,
     )
 
     system_prompt = """
@@ -1293,61 +1339,75 @@ Rules:
         conn = get_connection()
 
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
 
-            _assert_terminal_worker_ownership(
-                conn,
-                mission_id,
-                worker_owner_token,
-            )
+                _assert_terminal_worker_ownership(
+                    conn,
+                    mission_id,
+                    worker_owner_token,
+                )
 
-            conn.execute(
-                """
-                INSERT INTO mission_deliverables
+                conn.execute(
+                    """
+                    INSERT INTO mission_deliverables
+                        (
+                            mission_id,
+                            model,
+                            status,
+                            content,
+                            claims_json
+                        )
+                    VALUES
+                        (?, ?, 'Ready', ?, ?)
+                    ON CONFLICT(mission_id)
+                    DO UPDATE SET
+                        model=excluded.model,
+                        status='Ready',
+                        content=excluded.content,
+                        claims_json=excluded.claims_json,
+                        updated_at=CURRENT_TIMESTAMP
+                    """,
                     (
                         mission_id,
-                        model,
-                        status,
-                        content,
-                        claims_json
-                    )
-                VALUES
-                    (?, ?, 'Ready', ?, ?)
-                ON CONFLICT(mission_id)
-                DO UPDATE SET
-                    model=excluded.model,
-                    status='Ready',
-                    content=excluded.content,
-                    claims_json=excluded.claims_json,
-                    updated_at=CURRENT_TIMESTAMP
-                """,
-                (
-                    mission_id,
-                    REPORTER_MODEL,
-                    deliverable_content,
-                    claims_json,
-                ),
-            )
-            conn.commit()
+                        REPORTER_MODEL,
+                        deliverable_content,
+                        claims_json,
+                    ),
+                )
+                conn.commit()
+
+            except Exception:
+                conn.rollback()
+                raise
+
         finally:
             conn.close()
 
-        log_event(
-            mission_id,
-            "Reporter",
-            "completed",
-            "Final mission deliverable created",
-        )
+        try:
+            _log_reporter_event(
+                mission_id,
+                "completed",
+                "Final mission deliverable created",
+                worker_owner_token,
+            )
+        except Exception:
+            # The deliverable is already committed. Event logging is best-effort.
+            pass
 
         return get_deliverable(mission_id)
 
     except Exception:
-        log_event(
-            mission_id,
-            "Reporter",
-            "error",
-            "Final deliverable generation failed",
-        )
+        try:
+            _log_reporter_event(
+                mission_id,
+                "error",
+                "Final deliverable generation failed",
+                worker_owner_token,
+            )
+        except Exception:
+            # Preserve the original generation or ownership error.
+            pass
         raise
 
 

@@ -1,8 +1,9 @@
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services import executor
+from services import autonomous_worker, executor
 
 
 def _setup_database(tmp_path, monkeypatch):
@@ -179,8 +180,14 @@ def _setup_database(tmp_path, monkeypatch):
         "get_connection",
         get_connection,
     )
+    monkeypatch.setattr(
+        autonomous_worker,
+        "get_connection",
+        get_connection,
+    )
 
     executor.ensure_mission_approval_columns()
+    autonomous_worker.ensure_worker_lease_table()
 
     return mission_id, get_connection
 
@@ -342,6 +349,128 @@ def test_replan_replaces_only_pending_tail_and_preserves_completed_work(
     )
     assert approval_after["approved"] is False
 
+
+def test_replan_preserves_running_task_and_replaces_only_pending_tail(
+    tmp_path,
+    monkeypatch,
+):
+    mission_id, get_connection = _setup_database(
+        tmp_path,
+        monkeypatch,
+    )
+
+    conn = get_connection()
+
+    try:
+        conn.execute(
+            """
+            UPDATE mission_tasks
+            SET status='Running',
+                result='ACTIVE EXECUTION EVIDENCE',
+                execution_token='running-task-token',
+                started_at='2026-12-07 08:00:00'
+            WHERE mission_id=?
+              AND position=2
+            """,
+            (mission_id,),
+        )
+        conn.commit()
+
+        running_before = dict(
+            conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                  AND position=2
+                """,
+                (mission_id,),
+            ).fetchone()
+        )
+    finally:
+        conn.close()
+
+    approval = executor.approve_mission_plan(mission_id)
+    assert approval["approved"] is True
+
+    replacement_plan = (
+        "1. Build application\n"
+        "   Implement the application\n"
+        "2. Old verification\n"
+        "   Run the old verification\n"
+        "3. Verify fresh process\n"
+        "   Run deterministic verification in a fresh process\n"
+        "4. Final acceptance\n"
+        "   Run the final acceptance check"
+    )
+
+    replanned = executor.replan_pending_tasks(
+        mission_id,
+        replacement_plan,
+    )
+
+    assert [task["position"] for task in replanned] == [
+        1, 2, 3, 4
+    ]
+
+    conn = get_connection()
+
+    try:
+        after = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        mission = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions
+            WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    running_after = after[1]
+
+    for field in (
+        "id",
+        "position",
+        "title",
+        "instructions",
+        "status",
+        "result",
+        "execution_token",
+        "started_at",
+        "completed_at",
+    ):
+        assert running_after[field] == running_before[field]
+
+    assert running_after["status"] == "Running"
+    assert running_after["execution_token"] == "running-task-token"
+
+    new_pending = after[2:]
+    assert [task["title"] for task in new_pending] == [
+        "Verify fresh process",
+        "Final acceptance",
+    ]
+    assert all(task["status"] == "Pending" for task in new_pending)
+    assert all(task["execution_token"] is None for task in new_pending)
+
+    assert mission["approved_plan_fingerprint"] is None
+    assert mission["approved_at"] is None
+
+    approval_after = executor.get_mission_approval_status(mission_id)
+    assert approval_after["approved"] is False
 
 def test_replan_rejects_change_to_completed_prefix(
     tmp_path,
@@ -2242,3 +2371,123 @@ def test_replan_detector_ignores_old_marker_after_newer_normal_completion():
     assert detection["triggering_evidence"] == ""
     assert detection["triggering_task"] is None
     assert detection["pending_tasks"] == [tasks[2]]
+
+
+def test_replan_rejects_active_worker_lease_without_mutation(
+    tmp_path,
+    monkeypatch,
+):
+    mission_id, get_connection = _setup_database(
+        tmp_path,
+        monkeypatch,
+    )
+
+    approval = executor.approve_mission_plan(mission_id)
+    assert approval["approved"] is True
+
+    executor.ensure_mission_replan_history_table()
+
+    conn = get_connection()
+    try:
+        before_tasks = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        before_plan = conn.execute(
+            "SELECT plan FROM mission_plans WHERE mission_id=?",
+            (mission_id,),
+        ).fetchone()["plan"]
+
+        before_approval = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+
+        now = datetime.now(timezone.utc)
+        conn.execute(
+            """
+            INSERT INTO mission_worker_leases (
+                mission_id, owner_token, acquired_at,
+                heartbeat_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                mission_id,
+                "active-replan-test-worker",
+                now.isoformat(),
+                now.isoformat(),
+                (now + timedelta(minutes=5)).isoformat(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    replacement_plan = (
+        "1. Build application\n"
+        "   Implement the application\n"
+        "2. New verification\n"
+        "   Run the new verification\n"
+        "3. New final check\n"
+        "   Run the new final check"
+    )
+
+    with pytest.raises(RuntimeError, match="active worker lease"):
+        executor.replan_pending_tasks(mission_id, replacement_plan)
+
+    conn = get_connection()
+    try:
+        after_tasks = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM mission_tasks
+                WHERE mission_id=?
+                ORDER BY position
+                """,
+                (mission_id,),
+            ).fetchall()
+        ]
+
+        after_plan = conn.execute(
+            "SELECT plan FROM mission_plans WHERE mission_id=?",
+            (mission_id,),
+        ).fetchone()["plan"]
+
+        after_approval = conn.execute(
+            """
+            SELECT approved_plan_fingerprint, approved_at
+            FROM missions WHERE id=?
+            """,
+            (mission_id,),
+        ).fetchone()
+
+        history_count = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM mission_replan_history
+            WHERE mission_id=?
+            """,
+            (mission_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert after_tasks == before_tasks
+    assert after_plan == before_plan
+    assert dict(after_approval) == dict(before_approval)
+    assert history_count == 0

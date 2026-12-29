@@ -2557,12 +2557,12 @@ export default function MissionQueue() {
         [missionId]: data.tasks || [],
       }));
 
-      if (data.approval) {
-        setApprovalByMission((current) => ({
-          ...current,
-          [missionId]: data.approval,
-        }));
-      }
+      // A successful replan always requires fresh approval.
+      // Never retain approval from the previous executable plan.
+      setApprovalByMission((current) => ({
+        ...current,
+        [missionId]: { approved: false },
+      }));
 
       setReplanByMission((current) => {
         const next = { ...current };
@@ -2577,6 +2577,7 @@ export default function MissionQueue() {
         loadMissions(),
         loadPlan(missionId),
         loadTasks(missionId),
+        loadApprovalStatus(missionId),
       ]);
 
       return data;

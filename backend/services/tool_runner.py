@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Any, Final
+
+from services.workspace_executor import (
+    WorkspaceExecutionError,
+    _run_systemd_service,
+)
 
 
 SAFE_PATH: Final = (
@@ -27,71 +33,58 @@ class ToolDefinition:
 
 TOOLS: Final[dict[str, ToolDefinition]] = {
     "system.kernel": ToolDefinition(
-        name="system.kernel",
-        description="Display the operating-system kernel information.",
-        executable="uname",
-        arguments=("-a",),
+        "system.kernel",
+        "Display the operating-system kernel information.",
+        "uname",
+        ("-a",),
     ),
     "system.uptime": ToolDefinition(
-        name="system.uptime",
-        description="Display system uptime and load averages.",
-        executable="uptime",
-        arguments=(),
+        "system.uptime",
+        "Display system uptime and load averages.",
+        "uptime",
+        (),
     ),
     "system.disk": ToolDefinition(
-        name="system.disk",
-        description="Display mounted filesystem usage.",
-        executable="df",
-        arguments=(
-            "-h",
-            "--output=source,fstype,size,used,avail,pcent,target",
-        ),
+        "system.disk",
+        "Display mounted filesystem usage.",
+        "df",
+        ("-h", "--output=source,fstype,size,used,avail,pcent,target"),
     ),
     "system.memory": ToolDefinition(
-        name="system.memory",
-        description="Display system memory usage.",
-        executable="free",
-        arguments=("-h",),
+        "system.memory",
+        "Display system memory usage.",
+        "free",
+        ("-h",),
     ),
     "python.version": ToolDefinition(
-        name="python.version",
-        description="Display the installed Python version.",
-        executable="python3",
-        arguments=("--version",),
+        "python.version",
+        "Display the installed Python version.",
+        "python3",
+        ("--version",),
     ),
     "docker.version": ToolDefinition(
-        name="docker.version",
-        description="Display the installed Docker client version.",
-        executable="docker",
-        arguments=("--version",),
+        "docker.version",
+        "Display the installed Docker client version.",
+        "docker",
+        ("--version",),
     ),
     "virtualbox.version": ToolDefinition(
-        name="virtualbox.version",
-        description="Display the installed VirtualBox version.",
-        executable="VBoxManage",
-        arguments=("--version",),
+        "virtualbox.version",
+        "Display the installed VirtualBox version.",
+        "VBoxManage",
+        ("--version",),
     ),
     "pytest.version": ToolDefinition(
-        name="pytest.version",
-        description="Display the installed pytest version.",
-        executable="pytest",
-        arguments=("--version",),
+        "pytest.version",
+        "Display the installed pytest version.",
+        "pytest",
+        ("--version",),
     ),
 }
 
 
 def _resolve_executable(executable: str) -> str | None:
     return shutil.which(executable, path=SAFE_PATH)
-
-
-def _normalize_output(value: str | bytes | None) -> str:
-    if value is None:
-        return ""
-
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-
-    return value
 
 
 def _limit_output(value: str) -> tuple[str, bool]:
@@ -125,10 +118,7 @@ def run_tool(tool_name: str) -> dict[str, Any]:
         }
 
     executable = _resolve_executable(tool.executable)
-    command = [
-        executable or tool.executable,
-        *tool.arguments,
-    ]
+    command = [executable or tool.executable, *tool.arguments]
 
     if executable is None:
         return {
@@ -152,59 +142,54 @@ def run_tool(tool_name: str) -> dict[str, Any]:
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
     }
 
+    service_command = [
+        "/usr/bin/env",
+        "-i",
+        *(f"{key}={value}" for key, value in environment.items()),
+        *command,
+    ]
+
     started = time.monotonic()
+    timed_out = False
+    execution_error = None
+    completed = None
+    stdout_text = ""
+    stderr_text = ""
 
     try:
-        completed = subprocess.run(
-            [executable, *tool.arguments],
-            shell=False,
-            cwd="/tmp",
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=tool.timeout_seconds,
-            check=False,
-            close_fds=True,
-            start_new_session=True,
-        )
+        with tempfile.TemporaryFile(mode="w+b") as stdout_file:
+            with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+                try:
+                    completed = _run_systemd_service(
+                        service_command,
+                        timeout=tool.timeout_seconds,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_file,
+                        stderr=stderr_file,
+                        working_directory="/tmp",
+                    )
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                except (OSError, WorkspaceExecutionError) as error:
+                    execution_error = str(error)
 
-        duration_ms = int((time.monotonic() - started) * 1000)
+                stdout_file.seek(0)
+                stderr_file.seek(0)
+                stdout_text = stdout_file.read(OUTPUT_LIMIT + 1).decode(
+                    "utf-8", errors="replace"
+                )
+                stderr_text = stderr_file.read(OUTPUT_LIMIT + 1).decode(
+                    "utf-8", errors="replace"
+                )
+    except OSError as error:
+        execution_error = str(error)
 
-        stdout, stdout_truncated = _limit_output(
-            _normalize_output(completed.stdout),
-        )
-        stderr, stderr_truncated = _limit_output(
-            _normalize_output(completed.stderr),
-        )
+    stdout, stdout_truncated = _limit_output(stdout_text)
+    stderr, stderr_truncated = _limit_output(stderr_text)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    truncated = stdout_truncated or stderr_truncated
 
-        return {
-            "tool": tool.name,
-            "description": tool.description,
-            "status": (
-                "success"
-                if completed.returncode == 0
-                else "error"
-            ),
-            "command": command,
-            "exit_code": completed.returncode,
-            "duration_ms": duration_ms,
-            "timeout_seconds": tool.timeout_seconds,
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": stdout_truncated or stderr_truncated,
-        }
-
-    except subprocess.TimeoutExpired as error:
-        duration_ms = int((time.monotonic() - started) * 1000)
-
-        stdout, stdout_truncated = _limit_output(
-            _normalize_output(error.stdout),
-        )
-        stderr, stderr_truncated = _limit_output(
-            _normalize_output(error.stderr),
-        )
-
+    if timed_out:
         return {
             "tool": tool.name,
             "description": tool.description,
@@ -215,13 +200,11 @@ def run_tool(tool_name: str) -> dict[str, Any]:
             "timeout_seconds": tool.timeout_seconds,
             "stdout": stdout,
             "stderr": stderr,
-            "truncated": stdout_truncated or stderr_truncated,
+            "truncated": truncated,
             "error": "Tool execution exceeded its timeout.",
         }
 
-    except OSError as error:
-        duration_ms = int((time.monotonic() - started) * 1000)
-
+    if execution_error is not None:
         return {
             "tool": tool.name,
             "description": tool.description,
@@ -230,8 +213,21 @@ def run_tool(tool_name: str) -> dict[str, Any]:
             "exit_code": None,
             "duration_ms": duration_ms,
             "timeout_seconds": tool.timeout_seconds,
-            "stdout": "",
-            "stderr": "",
-            "truncated": False,
-            "error": str(error),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": truncated,
+            "error": execution_error,
         }
+
+    return {
+        "tool": tool.name,
+        "description": tool.description,
+        "status": "success" if completed.returncode == 0 else "error",
+        "command": command,
+        "exit_code": completed.returncode,
+        "duration_ms": duration_ms,
+        "timeout_seconds": tool.timeout_seconds,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": truncated,
+    }
